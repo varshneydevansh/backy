@@ -25,6 +25,21 @@ export const registeredComponentProps = (component: InteractiveComponentRegistry
   };
 };
 
+const SIMPLE_LIST_SCALAR_TYPES = new Set(['string', 'number', 'integer', 'boolean']);
+
+const isSimpleListItemsSchema = (items: unknown): boolean => {
+  const itemSchema = record(items);
+  const itemType = String(itemSchema.type || '');
+  if (SIMPLE_LIST_SCALAR_TYPES.has(itemType)) return true;
+  if (itemType === 'object') {
+    const props = record(itemSchema.properties);
+    const entries = Object.values(props);
+    if (entries.length === 0) return false;
+    return entries.every((field) => SIMPLE_LIST_SCALAR_TYPES.has(String(record(field).type || '')));
+  }
+  return false;
+};
+
 /** Schema-only fields use the same typed controls as explicit registry control definitions. */
 export const registeredComponentControls = (rawControls: unknown, rawSchema: unknown): Record<string, unknown>[] => {
   const controls = Array.isArray(rawControls) ? rawControls.filter((item) => item && typeof item === 'object' && !Array.isArray(item)) as Record<string, unknown>[] : [];
@@ -32,8 +47,42 @@ export const registeredComponentControls = (rawControls: unknown, rawSchema: unk
   const keys = [...new Set([...controls.map((item) => String(item.key || '')), ...Object.keys(properties)])].filter((key) => key && !['__proto__', 'constructor', 'prototype'].includes(key));
   return keys.map((key) => {
     const property = record(properties[key]), control = controls.find((item) => item.key === key) || {};
-    const type = Array.isArray(property.enum) ? 'select' : ['object', 'array'].includes(String(property.type)) ? 'json' : property.type === 'integer' ? 'number' : property.type;
-    return { ...property, label: property.title || key, type, options: property.enum, min: property.minimum, max: property.maximum,
-      step: property.type === 'integer' ? 1 : undefined, defaultValue: property.default, ...control, key };
+    const explicitControl = typeof property['x-control'] === 'string' ? property['x-control'].toLowerCase() : '';
+    const format = typeof property.format === 'string' ? property.format.toLowerCase() : '';
+    let type: unknown;
+    if (['image', 'link', 'list'].includes(explicitControl)) {
+      type = explicitControl === 'list' && !isSimpleListItemsSchema(property.items) ? 'json' : explicitControl;
+    } else if (Array.isArray(property.enum)) {
+      type = 'select';
+    } else if (property.type === 'string' && format === 'image') {
+      type = 'image';
+    } else if (property.type === 'string' && format === 'uri-reference') {
+      type = 'link';
+    } else if (property.type === 'array') {
+      type = isSimpleListItemsSchema(property.items) ? 'list' : 'json';
+    } else if (property.type === 'object') {
+      type = 'json';
+    } else if (property.type === 'integer') {
+      type = 'number';
+    } else {
+      type = property.type;
+    }
+    const merged = {
+      ...property,
+      label: property.title || key,
+      type,
+      options: property.enum,
+      min: property.minimum,
+      max: property.maximum,
+      step: property.type === 'integer' ? 1 : undefined,
+      defaultValue: property.default,
+      items: property.items,
+      ...control,
+      key,
+    };
+    if (merged.type === 'list' && !isSimpleListItemsSchema(merged.items)) {
+      merged.type = 'json';
+    }
+    return merged;
   });
 };

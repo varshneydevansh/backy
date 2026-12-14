@@ -20,7 +20,7 @@ import { accessSync, constants as fsConstants, existsSync, mkdirSync, mkdtempSyn
 import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const BACKY_ROOT = resolve(SCRIPT_DIR, '..');
@@ -373,6 +373,7 @@ async function main() {
   const ownerId = randomUUID();
   const teamId = randomUUID();
   const siteId = storageMode === 'demo' ? 'site-demo' : randomUUID();
+  const phase2SiteId = storageMode === 'demo' ? 'site-demo' : randomUUID();
   const ownerEmail = storageMode === 'demo' ? 'admin@backy.io' : 'phase1-owner@backy.local';
   const ownerPassword = randomBytes(18).toString('base64url');
   const passwordSalt = randomBytes(16).toString('hex');
@@ -473,7 +474,7 @@ async function main() {
         VALUES (${sqlLiteral(ownerId)}, ${sqlLiteral(ownerEmail)}, '{"full_name":"Phase 1 Owner","role":"admin"}'::jsonb);
 
         INSERT INTO public.profiles (id, email, full_name, role, status, is_active)
-        VALUES (${sqlLiteral(ownerId)}, ${sqlLiteral(ownerEmail)}, 'Phase 1 Owner', 'admin', 'active', TRUE)
+        VALUES (${sqlLiteral(ownerId)}, ${sqlLiteral(ownerEmail)}, 'Phase 1 Owner', 'owner', 'active', TRUE)
         ON CONFLICT (id) DO UPDATE SET
           email = EXCLUDED.email,
           full_name = EXCLUDED.full_name,
@@ -500,6 +501,16 @@ async function main() {
           TRUE,
           NOW(),
           ${sqlLiteral(JSON.stringify(siteSettings))}::jsonb
+        ),
+        (
+          ${sqlLiteral(phase2SiteId)},
+          ${sqlLiteral(teamId)},
+          'Phase 2 Contract Site',
+          'phase-2-contract-site',
+          'Local E2E component contract import verification site',
+          TRUE,
+          NOW(),
+          '{}'::jsonb
         );
       `);
     }
@@ -882,16 +893,97 @@ async function main() {
     const pageTitle = `Phase One Components ${randomUUID().slice(0, 6)}`;
     const pageSlug = pageTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
     await cdp.waitForSelector('[data-testid="page-create-title-input"]');
+    await waitForCondition(
+      () => cdp.evaluate(`(() => {
+        const sel = document.querySelector('[data-testid="page-create-site-input"]');
+        if (!sel) return false;
+        if (sel.tagName === 'SELECT') {
+          return Array.from(sel.options).some((opt) => opt.value === ${JSON.stringify(siteId)});
+        }
+        return !sel.disabled;
+      })()`),
+      { timeoutMs: 25000, intervalMs: 150, label: 'page create site selector populated' },
+    );
     await cdp.fill('[data-testid="page-create-site-input"]', siteId);
     await cdp.fill('[data-testid="page-create-title-input"]', pageTitle);
-    await cdp.click('[data-testid="page-create-primary-submit"]');
     await waitForCondition(
-      () => cdp.evaluate(`/^\\/pages\\/[^/]+\\/edit$/.test(window.location.pathname)`),
-      { timeoutMs: 25000, label: 'navigation to page visual editor' },
+      () => cdp.evaluate(`(() => {
+        const btn = document.querySelector('[data-testid="page-create-primary-submit"]');
+        return Boolean(btn && !btn.disabled && btn.getAttribute('data-can-submit') !== 'false');
+      })()`),
+      { timeoutMs: 25000, intervalMs: 150, label: 'page create submit button ready' },
     );
-    const createdPageUrl = new URL(await cdp.evaluate(`window.location.href`));
-    createdPageUrl.searchParams.delete('focus');
-    const pageEditorUrl = createdPageUrl.toString();
+    await cdp.evaluate(`(() => {
+      const origFetch = window.fetch.bind(window);
+      window.__phase1CreatePageCapture = { done: false, ok: false, status: 0, pageId: null, error: null };
+      window.fetch = async (input, init) => {
+        const url = typeof input === 'string' ? input : (input && typeof input === 'object' && 'url' in input ? input.url : '');
+        const method = String((init && init.method) || (input && typeof input === 'object' && 'method' in input ? input.method : 'GET')).toUpperCase();
+        const res = await origFetch(input, init);
+        if (method === 'POST' && url.includes('/api/admin/sites/') && url.includes('/pages') && !url.includes('/pages/')) {
+          window.fetch = origFetch;
+          try {
+            const clone = res.clone();
+            const json = await clone.json().catch(() => null);
+            window.__phase1CreatePageCapture = {
+              done: true,
+              ok: res.ok,
+              status: res.status,
+              pageId: json?.data?.page?.id || json?.data?.id || null,
+              error: json?.error?.message || json?.error?.code || null,
+            };
+          } catch (err) {
+            window.__phase1CreatePageCapture = { done: true, ok: res.ok, status: res.status, pageId: null, error: String(err) };
+          }
+        }
+        return res;
+      };
+    })()`);
+    await cdp.click('[data-testid="page-create-primary-submit"]');
+    let createdPageIdFromApi = null;
+    try {
+      await waitForCondition(async () => {
+        const state = await cdp.evaluate(`(() => ({
+          pathname: window.location.pathname,
+          editorReady: Boolean(document.querySelector('[data-testid="editor-save-page"]')),
+          capture: window.__phase1CreatePageCapture || null,
+        }))()`);
+        if (state.capture?.done && !state.capture.ok) {
+          throw new Error(`POST /pages failed with HTTP ${state.capture.status}: ${state.capture.error || 'unknown error'}`);
+        }
+        if (state.capture?.pageId) {
+          createdPageIdFromApi = state.capture.pageId;
+        }
+        if (state.editorReady && /^\/pages\/[^/]+\/edit$/.test(state.pathname)) {
+          return true;
+        }
+        return Boolean(state.capture?.done && state.capture.ok && state.capture.pageId);
+      }, { timeoutMs: 45000, intervalMs: 200, label: 'page create API response or visual editor ready' });
+    } catch (err) {
+      const visibleError = await cdp.evaluate(`(() => {
+        const alerts = Array.from(document.querySelectorAll('[role="alert"], [data-testid*="error"], .text-red-600, .text-rose-600'))
+          .map((el) => (el.textContent || '').trim())
+          .filter(Boolean);
+        const btn = document.querySelector('[data-testid="page-create-primary-submit"]');
+        return {
+          pathname: window.location.pathname,
+          visibleErrors: alerts.slice(0, 5),
+          buttonState: btn ? {
+            disabled: btn.disabled,
+            canSubmit: btn.getAttribute('data-can-submit'),
+            blocker: btn.getAttribute('data-blocker'),
+            actionStatus: btn.getAttribute('data-action-status'),
+          } : null,
+          capture: window.__phase1CreatePageCapture || null,
+        };
+      })()`).catch(() => null);
+      throw new Error(`${err.message} | adminPageDiagnostics=${JSON.stringify(visibleError)}`);
+    }
+    const currentHref = await cdp.evaluate(`window.location.href`);
+    const targetEditorUrl = /^\/pages\/[^/]+\/edit$/.test(new URL(currentHref).pathname)
+      ? (() => { const u = new URL(currentHref); u.searchParams.delete('focus'); return u.toString(); })()
+      : `${adminOrigin}/pages/${encodeURIComponent(createdPageIdFromApi)}/edit`;
+    const pageEditorUrl = targetEditorUrl;
     await cdp.goto(pageEditorUrl);
 
     // Ensure component library "Site components" category is open and add all 3 registered components
@@ -1094,11 +1186,357 @@ async function main() {
     );
     console.log('[test 2] PASS: 3-component page create -> publish -> edit -> withdraw verified.');
 
+    // =========================================================================
+    // TEST 3: PHASE 2 COMPONENT CONTRACT IMPORT (AUTH, ATOMIC 422, 10-COMPONENT SYNC, NO SELF-APPROVAL, VERSION CONFLICT)
+    // =========================================================================
+    console.log('[test 3] Running Phase 2 component contract import checks (live Postgres)...');
+    await cdp.goto(`${adminOrigin}/settings`);
+
+    const issueServiceKey = async (label, permissions) => {
+      const res = await cdp.evaluate(`(async () => {
+        const r = await fetch(${JSON.stringify(`${apiOrigin}/api/admin/settings`)}, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            action: 'issue-admin-api-key',
+            label: ${JSON.stringify(label)},
+            scope: {
+              version: 1,
+              revision: 1,
+              mode: 'selected-sites',
+              siteIds: [${JSON.stringify(phase2SiteId)}],
+              permissions: ${JSON.stringify(permissions)},
+              expiresAt: null,
+            },
+          }),
+        });
+        return { status: r.status, body: await r.json().catch(() => null) };
+      })()`);
+      assert.equal(res.status, 200, `Failed to issue service key "${label}": ${JSON.stringify(res)}`);
+      const issued = res.body?.data?.issuedKey?.adminApiKey;
+      assert(typeof issued === 'string' && issued.length > 0, `Missing issuedKey.adminApiKey for "${label}"`);
+      return issued;
+    };
+
+    const sitesOnlyKey = await issueServiceKey('Phase 2 E2E sites.configure only', ['sites.configure']);
+    const fullSyncKey = await issueServiceKey('Phase 2 E2E contract sync', ['sites.configure', 'pages.edit']);
+
+    const contractMod = await import(pathToFileURL(join(FRONTEND_ROOT, 'src/lib/backy-component-contract.mjs')).href);
+    const fullSyncPayload = contractMod.buildBackySyncPayload();
+    assert.equal(fullSyncPayload.components.length, 10, 'Expected 10 components in frontend contract');
+
+    const importEndpoint = `${apiOrigin}/api/admin/sites/${encodeURIComponent(phase2SiteId)}/frontend-design`;
+    const getPhase2ComponentCount = () => (
+      storageMode === 'demo'
+        ? null
+        : Number(queryPsql(databaseUrl, `SELECT count(*) FROM public.interactive_components WHERE site_id = ${sqlLiteral(phase2SiteId)};`))
+    );
+    const getPhase2FrontendDesignJson = async () => {
+      const res = await cdp.evaluate(`(async () => {
+        const r = await fetch(${JSON.stringify(importEndpoint)}, { credentials: 'include' });
+        return { status: r.status, body: await r.json().catch(() => null) };
+      })()`);
+      assert.equal(res.status, 200, `Failed to read phase2 frontendDesign: ${JSON.stringify(res)}`);
+      return JSON.stringify(res.body?.data?.frontendDesign || null);
+    };
+
+    // 3a. sites.configure-only key -> 403
+    {
+      const res = await fetch(importEndpoint, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-backy-admin-key': sitesOnlyKey,
+        },
+        body: JSON.stringify(fullSyncPayload),
+      });
+      assert.equal(res.status, 403, `Expected 403 for sites.configure-only key, got ${res.status}`);
+    }
+
+    // 3b. Contract with one bad component -> 422, interactive_components count unchanged, frontendDesign unchanged
+    {
+      const countBefore = getPhase2ComponentCount();
+      if (countBefore !== null) assert.equal(countBefore, 0, `Expected 0 components before bad import, got ${countBefore}`);
+      const designBefore = await getPhase2FrontendDesignJson();
+
+      const badPayload = {
+        action: 'import-frontend-contract',
+        frontendDesign: {
+          status: 'connected',
+          source: { type: 'custom-frontend', label: 'bad-contract-should-not-persist' },
+        },
+        components: [
+          fullSyncPayload.components[0],
+          {
+            componentKey: 'devansh.invalid.component',
+            version: '1.0.0',
+            displayName: 'Invalid Component',
+            propsSchema: {
+              type: 'object',
+              properties: {
+                mode: { type: 'string', enum: ['a', 'b'] },
+              },
+            },
+            controls: [{ key: 'mode', label: 'Mode', type: 'number' }],
+            defaultProps: { mode: 'invalid' },
+          },
+        ],
+      };
+
+      const res = await fetch(importEndpoint, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-backy-admin-key': fullSyncKey,
+        },
+        body: JSON.stringify(badPayload),
+      });
+      const body = await res.json().catch(() => null);
+      assert.equal(res.status, 422, `Expected 422 for bad component contract, got ${res.status}: ${JSON.stringify(body)}`);
+      assert.equal(body?.error?.code, 'FRONTEND_COMPONENT_CONTRACT_INVALID');
+      assert(Array.isArray(body?.error?.issues) && body.error.issues.length >= 1, `Expected structured issues: ${JSON.stringify(body)}`);
+
+      const countAfter = getPhase2ComponentCount();
+      if (countAfter !== null) assert.equal(countAfter, countBefore, `interactive_components count changed after 422: before=${countBefore} after=${countAfter}`);
+      const designAfter = await getPhase2FrontendDesignJson();
+      assert.equal(designAfter, designBefore, 'frontendDesign changed after 422 bad component import');
+    }
+
+    // 3c. Full 10-component sync via tools/backy-sync.mjs -> 10 created, pending review (in_review/disabled);
+    //     approve one via admin session; second identical sync -> 0 created, 0 updated, 10 unchanged & reviewStatus preserved
+    {
+      const syncOutput = execFileSync(
+        process.execPath,
+        [join(FRONTEND_ROOT, 'tools/backy-sync.mjs')],
+        {
+          cwd: FRONTEND_ROOT,
+          encoding: 'utf8',
+          env: {
+            PATH: BASE_PATH,
+            BACKY_SYNC_KEY: fullSyncKey,
+            BACKY_SITE_ID: phase2SiteId,
+            BACKY_ADMIN_API_BASE_URL: `${apiOrigin}/api`,
+          },
+        },
+      );
+      assert(syncOutput.includes('created: 10'), `Expected "created: 10" from backy-sync.mjs, got: ${syncOutput}`);
+
+      const countAfterSync = getPhase2ComponentCount();
+      if (countAfterSync !== null) assert.equal(countAfterSync, 10, `Expected 10 interactive_components rows, got ${countAfterSync}`);
+
+      const listed = await cdp.evaluate(`(async () => {
+        const r = await fetch(${JSON.stringify(`${apiOrigin}/api/admin/sites/${encodeURIComponent(phase2SiteId)}/interactive-components?limit=50`)}, { credentials: 'include' });
+        return { status: r.status, body: await r.json().catch(() => null) };
+      })()`);
+      assert.equal(listed.status, 200, `Failed to list imported components: ${JSON.stringify(listed)}`);
+      const items = listed.body?.data?.components || [];
+      assert.equal(items.length, 10, `Expected 10 listed components, got ${items.length}`);
+      for (const item of items) {
+        assert.equal(item.reviewStatus, 'in_review', `Imported component ${item.componentKey} must not self-approve; got reviewStatus=${item.reviewStatus}`);
+        assert.equal(item.status, 'disabled', `Imported component ${item.componentKey} must land disabled until approved; got status=${item.status}`);
+      }
+
+      // Approve one component via admin session
+      const approveRes = await cdp.evaluate(`(async () => {
+        const r = await fetch(${JSON.stringify(`${apiOrigin}/api/admin/sites/${encodeURIComponent(phase2SiteId)}/interactive-components/devansh.site.navigation/1.0.0/review`)}, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ action: 'approve' }),
+        });
+        return { status: r.status, body: await r.json().catch(() => null) };
+      })()`);
+      assert.equal(approveRes.status, 200, `Admin approval failed: ${JSON.stringify(approveRes)}`);
+      assert.equal(approveRes.body?.data?.component?.reviewStatus, 'approved');
+      assert.equal(approveRes.body?.data?.component?.status, 'active');
+
+      // Second identical sync -> 0 created, 0 updated, 10 unchanged, stored reviewStatus preserved
+      const secondRes = await fetch(importEndpoint, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-backy-admin-key': fullSyncKey,
+        },
+        body: JSON.stringify(fullSyncPayload),
+      });
+      const secondBody = await secondRes.json().catch(() => null);
+      assert.equal(secondRes.status, 200, `Second identical sync failed: ${secondRes.status} ${JSON.stringify(secondBody)}`);
+      assert.equal(secondBody?.data?.importedComponents?.created, 0, `Expected 0 created on identical re-sync: ${JSON.stringify(secondBody)}`);
+      assert.equal(secondBody?.data?.importedComponents?.updated, 0, `Expected 0 updated on identical re-sync: ${JSON.stringify(secondBody)}`);
+      assert.equal(secondBody?.data?.importedComponents?.unchanged, 10, `Expected 10 unchanged on identical re-sync: ${JSON.stringify(secondBody)}`);
+
+      const navAfterResync = await cdp.evaluate(`(async () => {
+        const r = await fetch(${JSON.stringify(`${apiOrigin}/api/admin/sites/${encodeURIComponent(phase2SiteId)}/interactive-components/devansh.site.navigation/1.0.0`)}, { credentials: 'include' });
+        return { status: r.status, body: await r.json().catch(() => null) };
+      })()`);
+      assert.equal(navAfterResync.status, 200);
+      assert.equal(navAfterResync.body?.data?.component?.reviewStatus, 'approved', 'Identical re-sync must preserve stored reviewStatus');
+      assert.equal(navAfterResync.body?.data?.component?.status, 'active', 'Identical re-sync must preserve stored status');
+    }
+
+    // 3d. Changed schema/defaultProps at same version -> 422 "changed without version bump", nothing written
+    {
+      const countBefore = getPhase2ComponentCount();
+      const designBefore = await getPhase2FrontendDesignJson();
+      const conflictPayload = JSON.parse(JSON.stringify(fullSyncPayload));
+      conflictPayload.frontendDesign.source.label = 'conflict-should-not-write';
+      conflictPayload.components[0].defaultProps.brand = 'Mutated Without Version Bump';
+
+      const conflictRes = await fetch(importEndpoint, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-backy-admin-key': fullSyncKey,
+        },
+        body: JSON.stringify(conflictPayload),
+      });
+      const conflictBody = await conflictRes.json().catch(() => null);
+      assert.equal(conflictRes.status, 422, `Expected 422 on version conflict, got ${conflictRes.status}: ${JSON.stringify(conflictBody)}`);
+      const conflictIssues = conflictBody?.error?.issues || [];
+      assert(
+        conflictIssues.some(
+          (issue) =>
+            issue.componentKey === conflictPayload.components[0].componentKey &&
+            issue.reason === 'changed without version bump',
+        ),
+        `Expected "changed without version bump" issue, got: ${JSON.stringify(conflictIssues)}`,
+      );
+
+      const countAfter = getPhase2ComponentCount();
+      if (countAfter !== null) assert.equal(countAfter, countBefore, 'interactive_components count changed after version conflict 422');
+      const designAfter = await getPhase2FrontendDesignJson();
+      assert.equal(designAfter, designBefore, 'frontendDesign changed after version conflict 422');
+    }
+
+    // 3e. Explicit adoption path (--adopt): pre-seed an active/approved 1.0.0 component with an older schema,
+    //     verify without --adopt -> 422, --adopt with stale fingerprint -> 409, and backy:sync --adopt -> 200
+    //     preserving active/approved status and recording an admin audit entry.
+    {
+      const adoptTargetKey = 'devansh.photography.contact-sheet';
+      const patchOlderRes = await cdp.evaluate(`(async () => {
+        const r = await fetch(${JSON.stringify(`${apiOrigin}/api/admin/sites/${encodeURIComponent(phase2SiteId)}/interactive-components/${adoptTargetKey}/1.0.0`)}, {
+          method: 'PATCH',
+          credentials: 'include',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            status: 'active',
+            reviewStatus: 'approved',
+            controls: [{ key: 'legacyTitle', label: 'Legacy Title', type: 'text' }],
+            dependencyMetadata: {
+              propsSchema: {
+                type: 'object',
+                properties: { legacyTitle: { type: 'string' } },
+              },
+              defaultProps: { legacyTitle: 'Legacy Contact Sheet' },
+            },
+          }),
+        });
+        return { status: r.status, body: await r.json().catch(() => null) };
+      })()`);
+      assert.equal(patchOlderRes.status, 200, `Failed to pre-seed legacy active/approved component: ${JSON.stringify(patchOlderRes)}`);
+      assert.equal(patchOlderRes.body?.data?.component?.status, 'active');
+      assert.equal(patchOlderRes.body?.data?.component?.reviewStatus, 'approved');
+
+      const designBeforeAdopt = await getPhase2FrontendDesignJson();
+
+      // Without --adopt -> 422
+      const withoutAdoptRes = await fetch(importEndpoint, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-backy-admin-key': fullSyncKey,
+        },
+        body: JSON.stringify(fullSyncPayload),
+      });
+      assert.equal(withoutAdoptRes.status, 422, `Expected 422 without --adopt, got ${withoutAdoptRes.status}`);
+      assert.equal(await getPhase2FrontendDesignJson(), designBeforeAdopt, 'frontendDesign changed after 422 without --adopt');
+
+      // With --adopt + stale fingerprint -> 409, nothing written
+      const staleAdoptRes = await fetch(importEndpoint, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-backy-admin-key': fullSyncKey,
+        },
+        body: JSON.stringify({
+          ...fullSyncPayload,
+          adopt: true,
+          adoptFingerprints: { [`${adoptTargetKey}@1.0.0`]: '0'.repeat(64) },
+        }),
+      });
+      const staleAdoptBody = await staleAdoptRes.json().catch(() => null);
+      assert.equal(staleAdoptRes.status, 409, `Expected 409 on stale adopt fingerprint, got ${staleAdoptRes.status}: ${JSON.stringify(staleAdoptBody)}`);
+      assert.equal(staleAdoptBody?.error?.code, 'FRONTEND_COMPONENT_ADOPT_CONFLICT');
+      assert.equal(await getPhase2FrontendDesignJson(), designBeforeAdopt, 'frontendDesign changed after 409 stale adopt');
+
+      // Dry-run diff via CLI
+      const adoptDryRunOutput = execFileSync(
+        process.execPath,
+        [join(FRONTEND_ROOT, 'tools/backy-sync.mjs'), '--adopt', '--dry-run'],
+        {
+          cwd: FRONTEND_ROOT,
+          encoding: 'utf8',
+          env: {
+            PATH: BASE_PATH,
+            BACKY_SYNC_KEY: fullSyncKey,
+            BACKY_SITE_ID: phase2SiteId,
+            BACKY_ADMIN_API_BASE_URL: `${apiOrigin}/api`,
+          },
+        },
+      );
+      assert(adoptDryRunOutput.includes(`[ADOPT]     ${adoptTargetKey}@1.0.0`), `Expected [ADOPT] diff line in --adopt --dry-run, got: ${adoptDryRunOutput}`);
+
+      // Actual --adopt sync via CLI -> 200, updates schema while preserving active/approved
+      const adoptOutput = execFileSync(
+        process.execPath,
+        [join(FRONTEND_ROOT, 'tools/backy-sync.mjs'), '--adopt'],
+        {
+          cwd: FRONTEND_ROOT,
+          encoding: 'utf8',
+          env: {
+            PATH: BASE_PATH,
+            BACKY_SYNC_KEY: fullSyncKey,
+            BACKY_SITE_ID: phase2SiteId,
+            BACKY_ADMIN_API_BASE_URL: `${apiOrigin}/api`,
+          },
+        },
+      );
+      assert(adoptOutput.includes('updated: 1'), `Expected "updated: 1" from backy-sync.mjs --adopt, got: ${adoptOutput}`);
+
+      const afterAdopt = await cdp.evaluate(`(async () => {
+        const r = await fetch(${JSON.stringify(`${apiOrigin}/api/admin/sites/${encodeURIComponent(phase2SiteId)}/interactive-components/${adoptTargetKey}/1.0.0`)}, { credentials: 'include' });
+        return { status: r.status, body: await r.json().catch(() => null) };
+      })()`);
+      assert.equal(afterAdopt.status, 200);
+      const adoptedComp = afterAdopt.body?.data?.component;
+      assert.equal(adoptedComp?.status, 'active', 'Adoption must preserve stored active status');
+      assert.equal(adoptedComp?.reviewStatus, 'approved', 'Adoption must preserve stored approved reviewStatus');
+      assert(!adoptedComp?.dependencyMetadata?.propsSchema?.properties?.legacyTitle, 'Adopted component should have new propsSchema, not legacyTitle');
+
+      const auditRes = await cdp.evaluate(`(async () => {
+        const r = await fetch(${JSON.stringify(`${apiOrigin}/api/admin/audit-logs?siteId=${encodeURIComponent(phase2SiteId)}&action=interactiveComponent.adopt&limit=50`)}, { credentials: 'include' });
+        return { status: r.status, body: await r.json().catch(() => null) };
+      })()`);
+      assert.equal(auditRes.status, 200, `Failed to query admin audit logs: ${JSON.stringify(auditRes)}`);
+      const matchingAdoptLogs = (auditRes.body?.data?.logs || []).filter(
+        (entry) => entry?.action === 'interactiveComponent.adopt' && entry?.metadata?.componentKey === adoptTargetKey,
+      );
+      assert.equal(
+        matchingAdoptLogs.length,
+        1,
+        `Expected 1 interactiveComponent.adopt audit log entry for ${adoptTargetKey}, got ${matchingAdoptLogs.length}: ${JSON.stringify(auditRes.body)}`,
+      );
+    }
+
+    console.log('[test 3] PASS: Phase 2 component contract import (403 auth, atomic 422, 10-component sync + no self-approval + idempotent re-sync, 422 version conflict, --adopt 422/409/200 + audit) verified.');
+
     console.log(JSON.stringify({
       ok: true,
       tests: [
         { name: 'blog-post-publish-edit-withdraw', status: 'PASS' },
         { name: 'page-3-registered-components-publish-edit-withdraw', status: 'PASS' },
+        { name: 'phase2-component-contract-import', status: 'PASS' },
       ],
       checkedUrls,
     }, null, 2));

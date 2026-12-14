@@ -1129,6 +1129,7 @@ export function PropertyPanel({
 
   const [isMediaLibraryOpen, setIsMediaLibraryOpen] = useState(false);
   const [mediaField, setMediaField] = useState<EditorMediaField>('src');
+  const [interactiveMediaControlKey, setInteractiveMediaControlKey] = useState<string | null>(null);
   const [mediaOpenTab, setMediaOpenTab] = useState<'library' | 'upload'>('library');
   const [mediaAllowedTypes, setMediaAllowedTypes] = useState<EditorMediaAllowedTypes>('image');
   const [mediaUploadFilter, setMediaUploadFilter] = useState<EditorMediaUploadFilter>('all');
@@ -1143,7 +1144,7 @@ export function PropertyPanel({
   const [showAppliedFeedback, setShowAppliedFeedback] = useState(false);
   const [elementApiCopyState, setElementApiCopyState] = useState<ElementApiCopyState>('idle');
   const siteId = mediaContext?.siteId;
-  const openMediaLibrary = (field: EditorMediaField, mode: EditorMediaPickerMode = 'library', openerTestId = '') => {
+  const openMediaLibrary = (field: EditorMediaField, mode: EditorMediaPickerMode = 'library', openerTestId = '', controlKey?: string) => {
     const action = buildEditorMediaPickerAction({
       field,
       mode,
@@ -1159,6 +1160,7 @@ export function PropertyPanel({
     }
 
     setMediaField(field);
+    setInteractiveMediaControlKey(field === 'interactiveControlImage' ? (controlKey || null) : null);
     setMediaOpenTab(mode);
     setMediaReturnFocusTargetId(openerTestId);
     if (field === 'video') {
@@ -1902,8 +1904,27 @@ export function PropertyPanel({
       {/* Modals */}
       <MediaLibraryModal
         isOpen={isMediaLibraryOpen}
-        onClose={() => setIsMediaLibraryOpen(false)}
+        onClose={() => {
+          setIsMediaLibraryOpen(false);
+          setInteractiveMediaControlKey(null);
+        }}
         onSelect={(media, selectionOptions) => {
+          if (mediaField === 'interactiveControlImage' && interactiveMediaControlKey) {
+            const currentControls = Array.isArray(element.props.controls)
+              ? element.props.controls.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object' && !Array.isArray(item)))
+              : [];
+            const nextProps: ElementProps = {
+              ...element.props,
+              [interactiveMediaControlKey]: media.url,
+              ...(currentControls.length > 0
+                ? { controls: updateInteractiveControlList(currentControls, interactiveMediaControlKey, media.url) }
+                : {}),
+            };
+            guardedOnChange({ props: nextProps });
+            setInteractiveMediaControlKey(null);
+            return;
+          }
+
           if (mediaField === 'downloadFile') {
             const downloadHref = buildMediaDownloadHref(media.id, mediaContext?.siteId);
             const nextProps: ElementProps = {
@@ -2116,7 +2137,7 @@ interface ContentPropertiesProps {
   element: CanvasElement;
   onChange: (updates: Partial<ElementProps>) => void;
   onElementChange?: (updates: Partial<CanvasElement>) => void;
-  onOpenMedia: (field: EditorMediaField, mode?: EditorMediaPickerMode, openerTestId?: string) => void;
+  onOpenMedia: (field: EditorMediaField, mode?: EditorMediaPickerMode, openerTestId?: string, controlKey?: string) => void;
   onOpenEmoji: () => void;
   collections: Collection[];
   collectionsError: string | null;
@@ -2147,9 +2168,49 @@ const getInteractiveControlLabel = (control: Record<string, unknown>): string =>
   getInteractiveControlString(control, 'label') || getInteractiveControlKey(control) || 'Control'
 );
 
+const getInteractiveListItemSchema = (control: Record<string, unknown>): Record<string, unknown> | null => {
+  const items = control.items;
+  if (!items || typeof items !== 'object' || Array.isArray(items)) return null;
+  const schema = items as Record<string, unknown>;
+  const itemType = typeof schema.type === 'string' ? schema.type : '';
+  if (['string', 'number', 'integer', 'boolean'].includes(itemType)) return schema;
+  if (itemType === 'object' && schema.properties && typeof schema.properties === 'object' && !Array.isArray(schema.properties)) {
+    const entries = Object.values(schema.properties as Record<string, unknown>);
+    if (entries.length > 0 && entries.every((field) => {
+      const fType = field && typeof field === 'object' && !Array.isArray(field) ? String((field as Record<string, unknown>).type || '') : '';
+      return ['string', 'number', 'integer', 'boolean'].includes(fType);
+    })) {
+      return schema;
+    }
+  }
+  return null;
+};
+
+const createDefaultListItem = (itemSchema: Record<string, unknown>): unknown => {
+  const itemType = String(itemSchema.type || 'string');
+  if (itemType === 'string') return '';
+  if (itemType === 'number' || itemType === 'integer') return 0;
+  if (itemType === 'boolean') return false;
+  if (itemType === 'object' && itemSchema.properties && typeof itemSchema.properties === 'object') {
+    const obj: Record<string, unknown> = {};
+    for (const [k, def] of Object.entries(itemSchema.properties as Record<string, unknown>)) {
+      const field = def && typeof def === 'object' && !Array.isArray(def) ? (def as Record<string, unknown>) : {};
+      if (field.default !== undefined) obj[k] = field.default;
+      else if (field.type === 'boolean') obj[k] = false;
+      else if (field.type === 'number' || field.type === 'integer') obj[k] = 0;
+      else obj[k] = '';
+    }
+    return obj;
+  }
+  return '';
+};
+
 const getInteractiveControlType = (control: Record<string, unknown>): string => {
   const type = getInteractiveControlString(control, 'type', 'text').toLowerCase();
-  return ['range', 'number', 'select', 'radio', 'checkbox', 'boolean', 'toggle', 'color', 'textarea', 'json', 'code'].includes(type)
+  if (type === 'list') {
+    return getInteractiveListItemSchema(control) ? 'list' : 'json';
+  }
+  return ['range', 'number', 'select', 'radio', 'checkbox', 'boolean', 'toggle', 'color', 'textarea', 'image', 'link', 'json', 'code'].includes(type)
     ? type
     : 'text';
 };
@@ -2272,6 +2333,9 @@ const normalizeInteractiveControlValue = (
   }
   if (controlType === 'select' || controlType === 'radio') {
     return getInteractiveControlOptionValue(control, value);
+  }
+  if (controlType === 'list') {
+    return Array.isArray(value) ? value : [];
   }
   if (controlType === 'json') {
     return normalizeInteractiveJsonControlValue(value);
@@ -2484,6 +2548,11 @@ function ContentProperties({
   mediaCreateDisabledReason,
 }: ContentPropertiesProps) {
   const normalizedType = normalizeCanvasElementType(element.type);
+  const storePages = useStore((state) => state.pages);
+  const sitePages = useMemo(
+    () => (siteId ? storePages.filter((p) => p.siteId === siteId) : storePages),
+    [siteId, storePages],
+  );
   const textElementContent = normalizeTextElementContent(element.props.content, normalizedType, element.props);
   const hasTextContent = ['text', 'heading', 'paragraph', 'quote', 'list', 'collapsible'].includes(normalizedType);
   const hasImageContent = normalizedType === 'image';
@@ -2527,12 +2596,12 @@ function ContentProperties({
   const getMediaPickerAction = (field: EditorMediaPickerTarget, mode: EditorMediaPickerMode = 'library') => (
     buildEditorMediaPickerAction({ field, mode, ...mediaPickerContext })
   );
-  const openMediaPicker = (field: EditorMediaField, mode: EditorMediaPickerMode = 'library', openerTestId = '') => {
+  const openMediaPicker = (field: EditorMediaField, mode: EditorMediaPickerMode = 'library', openerTestId = '', controlKey?: string) => {
     if (getMediaPickerAction(field, mode).disabledReason) {
       return;
     }
 
-    onOpenMedia(field, mode, openerTestId);
+    onOpenMedia(field, mode, openerTestId, controlKey);
   };
   const updateNavigationWithSyncedLinks = (propsUpdates: Partial<ElementProps>) => {
     const synced = buildNavigationElementSync(element, propsUpdates);
@@ -5659,6 +5728,214 @@ function ContentProperties({
                           />
                           Enabled
                         </label>
+                      ) : controlType === 'image' ? (
+                        <div className="space-y-1.5">
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={stringValue}
+                              placeholder="https://... or select from media library"
+                              disabled={Boolean(controlAction.disabledReason)}
+                              aria-describedby={interactiveActionStatusId}
+                              onChange={(e) => updateInteractiveControlValue(controlKey, e.target.value)}
+                              data-testid={`editor-interactive-control-input-${controlKey}`}
+                              data-control-key={controlKey}
+                              data-control-type={controlType}
+                              className={cn(
+                                'flex-1 min-w-0 px-2 py-1.5 text-sm rounded-md border bg-background',
+                                'focus:outline-none focus:ring-2 focus:ring-ring',
+                                controlAction.disabledReason && 'cursor-not-allowed opacity-60'
+                              )}
+                            />
+                            <button
+                              type="button"
+                              disabled={Boolean(getMediaPickerAction('interactiveControlImage', 'library').disabledReason)}
+                              onClick={() => openMediaPicker('interactiveControlImage', 'library', `editor-interactive-control-pick-${controlKey}`, controlKey)}
+                              data-testid={`editor-interactive-control-pick-${controlKey}`}
+                              className="px-2 py-1.5 text-xs rounded-md border bg-muted hover:bg-muted/80 disabled:opacity-50"
+                            >
+                              Media
+                            </button>
+                          </div>
+                          {stringValue && (
+                            <img src={stringValue} alt="" className="h-12 w-12 rounded border object-cover" />
+                          )}
+                        </div>
+                      ) : controlType === 'link' ? (
+                        <div className="space-y-1.5">
+                          <input
+                            type="text"
+                            value={stringValue}
+                            placeholder="/path or https://..."
+                            disabled={Boolean(controlAction.disabledReason)}
+                            aria-describedby={interactiveActionStatusId}
+                            onChange={(e) => updateInteractiveControlValue(controlKey, e.target.value)}
+                            data-testid={`editor-interactive-control-input-${controlKey}`}
+                            data-control-key={controlKey}
+                            data-control-type={controlType}
+                            className={cn(
+                              'w-full px-2 py-1.5 text-sm rounded-md border bg-background',
+                              'focus:outline-none focus:ring-2 focus:ring-ring',
+                              controlAction.disabledReason && 'cursor-not-allowed opacity-60'
+                            )}
+                          />
+                          {sitePages.length > 0 && (
+                            <select
+                              value={sitePages.some((p) => `/${p.slug.replace(/^\//, '')}` === stringValue) ? stringValue : ''}
+                              disabled={Boolean(controlAction.disabledReason)}
+                              onChange={(e) => {
+                                if (e.target.value) updateInteractiveControlValue(controlKey, e.target.value);
+                              }}
+                              data-testid={`editor-interactive-control-page-picker-${controlKey}`}
+                              className="w-full px-2 py-1 text-xs rounded-md border bg-background text-muted-foreground"
+                            >
+                              <option value="">Pick a page...</option>
+                              {sitePages.map((p) => {
+                                const href = p.slug === 'home' || p.slug === '' ? '/' : `/${p.slug.replace(/^\//, '')}`;
+                                return <option key={p.id} value={href}>{p.title} ({href})</option>;
+                              })}
+                            </select>
+                          )}
+                        </div>
+                      ) : controlType === 'list' ? (
+                        (() => {
+                          const itemSchema = getInteractiveListItemSchema(control);
+                          const listItems = Array.isArray(rawValue) ? rawValue : [];
+                          const itemType = String(itemSchema?.type || 'string');
+                          const objectProps = itemType === 'object' && itemSchema?.properties && typeof itemSchema.properties === 'object'
+                            ? Object.entries(itemSchema.properties as Record<string, Record<string, unknown>>)
+                            : [];
+                          const commitList = (next: unknown[]) => updateInteractiveControlValue(controlKey, next);
+                          return (
+                            <div className="space-y-1.5" data-testid={`editor-interactive-control-list-${controlKey}`}>
+                              {listItems.map((item, idx) => (
+                                <div key={idx} className="rounded-md border bg-background p-2 space-y-1.5">
+                                  <div className="flex items-center justify-between gap-1 text-[11px] text-muted-foreground">
+                                    <span>Item {idx + 1}</span>
+                                    <div className="flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        disabled={Boolean(controlAction.disabledReason) || idx === 0}
+                                        onClick={() => {
+                                          const next = [...listItems];
+                                          [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                                          commitList(next);
+                                        }}
+                                        className="px-1.5 py-0.5 rounded border hover:bg-muted disabled:opacity-40"
+                                        aria-label={`Move item ${idx + 1} up`}
+                                      >
+                                        ↑
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={Boolean(controlAction.disabledReason) || idx === listItems.length - 1}
+                                        onClick={() => {
+                                          const next = [...listItems];
+                                          [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+                                          commitList(next);
+                                        }}
+                                        className="px-1.5 py-0.5 rounded border hover:bg-muted disabled:opacity-40"
+                                        aria-label={`Move item ${idx + 1} down`}
+                                      >
+                                        ↓
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={Boolean(controlAction.disabledReason)}
+                                        onClick={() => commitList(listItems.filter((_, i) => i !== idx))}
+                                        className="px-1.5 py-0.5 rounded border text-destructive hover:bg-destructive/10 disabled:opacity-40"
+                                        aria-label={`Remove item ${idx + 1}`}
+                                      >
+                                        ×
+                                      </button>
+                                    </div>
+                                  </div>
+                                  {itemType === 'object' ? (
+                                    <div className="space-y-1">
+                                      {objectProps.map(([fieldKey, fieldDef]) => {
+                                        const fieldVal = item && typeof item === 'object' && !Array.isArray(item) ? (item as Record<string, unknown>)[fieldKey] : '';
+                                        const fieldType = String(fieldDef?.type || 'string');
+                                        const updateField = (nextFieldVal: unknown) => {
+                                          const next = listItems.map((entry, i) => (
+                                            i === idx
+                                              ? { ...(entry && typeof entry === 'object' && !Array.isArray(entry) ? entry as Record<string, unknown> : {}), [fieldKey]: nextFieldVal }
+                                              : entry
+                                          ));
+                                          commitList(next);
+                                        };
+                                        return (
+                                          <label key={fieldKey} className="block space-y-0.5 text-[11px] text-muted-foreground">
+                                            <span>{String(fieldDef?.title || fieldKey)}</span>
+                                            {fieldType === 'boolean' ? (
+                                              <input
+                                                type="checkbox"
+                                                checked={Boolean(fieldVal)}
+                                                disabled={Boolean(controlAction.disabledReason)}
+                                                onChange={(e) => updateField(e.target.checked)}
+                                                className="ml-2"
+                                              />
+                                            ) : Array.isArray(fieldDef?.enum) ? (
+                                              <select
+                                                value={fieldVal === undefined || fieldVal === null ? '' : String(fieldVal)}
+                                                disabled={Boolean(controlAction.disabledReason)}
+                                                onChange={(e) => updateField(e.target.value)}
+                                                className="w-full px-2 py-1 text-xs rounded border bg-background text-foreground"
+                                              >
+                                                {(fieldDef.enum as unknown[]).map((opt) => (
+                                                  <option key={String(opt)} value={String(opt)}>{String(opt)}</option>
+                                                ))}
+                                              </select>
+                                            ) : (
+                                              <input
+                                                type={fieldType === 'number' || fieldType === 'integer' ? 'number' : 'text'}
+                                                value={fieldVal === undefined || fieldVal === null ? '' : String(fieldVal)}
+                                                disabled={Boolean(controlAction.disabledReason)}
+                                                onChange={(e) => updateField(
+                                                  fieldType === 'number' || fieldType === 'integer'
+                                                    ? (e.target.value === '' ? 0 : Number(e.target.value))
+                                                    : e.target.value,
+                                                )}
+                                                className="w-full px-2 py-1 text-xs rounded border bg-background text-foreground"
+                                              />
+                                            )}
+                                          </label>
+                                        );
+                                      })}
+                                    </div>
+                                  ) : itemType === 'boolean' ? (
+                                    <input
+                                      type="checkbox"
+                                      checked={Boolean(item)}
+                                      disabled={Boolean(controlAction.disabledReason)}
+                                      onChange={(e) => commitList(listItems.map((entry, i) => (i === idx ? e.target.checked : entry)))}
+                                    />
+                                  ) : (
+                                    <input
+                                      type={itemType === 'number' || itemType === 'integer' ? 'number' : 'text'}
+                                      value={item === undefined || item === null ? '' : String(item)}
+                                      disabled={Boolean(controlAction.disabledReason)}
+                                      onChange={(e) => commitList(listItems.map((entry, i) => (
+                                        i === idx
+                                          ? (itemType === 'number' || itemType === 'integer' ? (e.target.value === '' ? 0 : Number(e.target.value)) : e.target.value)
+                                          : entry
+                                      )))}
+                                      className="w-full px-2 py-1 text-xs rounded border bg-background text-foreground"
+                                    />
+                                  )}
+                                </div>
+                              ))}
+                              <button
+                                type="button"
+                                disabled={Boolean(controlAction.disabledReason)}
+                                onClick={() => commitList([...listItems, itemSchema ? createDefaultListItem(itemSchema) : ''])}
+                                data-testid={`editor-interactive-control-list-add-${controlKey}`}
+                                className="w-full px-2 py-1 text-xs rounded-md border border-dashed text-muted-foreground hover:bg-muted disabled:opacity-50"
+                              >
+                                + Add item
+                              </button>
+                            </div>
+                          );
+                        })()
                       ) : controlType === 'textarea' || controlType === 'json' || controlType === 'code' ? (
                         <textarea
                           value={controlType === 'json' ? interactiveJsonValue : stringValue}

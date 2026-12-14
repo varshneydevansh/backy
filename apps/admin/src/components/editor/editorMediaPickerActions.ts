@@ -1,4 +1,4 @@
-export type EditorMediaField = 'src' | 'video' | 'audio' | 'embed' | 'interactiveFallbackImage' | 'downloadFile';
+export type EditorMediaField = 'src' | 'video' | 'audio' | 'embed' | 'interactiveFallbackImage' | 'interactiveControlImage' | 'downloadFile';
 export type EditorMediaPickerTarget = EditorMediaField | 'font';
 export type EditorMediaPickerMode = 'library' | 'upload';
 
@@ -17,6 +17,7 @@ const editorMediaPickerTargetLabel = (field: EditorMediaPickerTarget): string =>
   if (field === 'audio') return 'audio';
   if (field === 'embed') return 'embed media';
   if (field === 'interactiveFallbackImage') return 'fallback image';
+  if (field === 'interactiveControlImage') return 'component image';
   if (field === 'downloadFile') return 'download file';
   if (field === 'font') return 'font file';
   return 'image';

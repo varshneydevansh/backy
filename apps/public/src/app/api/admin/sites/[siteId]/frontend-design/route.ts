@@ -1,4 +1,4 @@
-import { persistFrontendDesignWithHistory } from '@/lib/templateHistory';
+import { persistFrontendDesignWithHistory, templateRevisionFingerprint } from '@/lib/templateHistory';
 /**
  * Admin frontend design contract endpoint.
  *
@@ -6,7 +6,7 @@ import { persistFrontendDesignWithHistory } from '@/lib/templateHistory';
  * PATCH /api/admin/sites/[siteId]/frontend-design
  * POST  /api/admin/sites/[siteId]/frontend-design with { action: "capture-site-defaults" }
  *       or { action: "capture-content-template", resourceType, resourceId }
- *       or { action: "import-frontend-contract", frontendDesign|contract|manifest }
+ *       or { action: "import-frontend-contract", frontendDesign|contract|manifest, components? }
  */
 
 import { NextRequest, NextResponse } from "next/server";
@@ -14,15 +14,27 @@ import { normalizeFrontendRuntimeDeclaration, type FormDefinition, type Site, ty
 import { requireAdminAccess } from "@/lib/adminAccess";
 import { recordAdminAudit } from "@/lib/adminAudit";
 import {
+  createInteractiveComponent,
   getAdminBlogPostById,
   getAdminPageById,
   getCollectionByIdOrSlug,
   getCollectionRecordByIdOrSlug,
   getFormById,
+  getInteractiveComponent,
   getPageSummary,
   getReusableSectionByIdOrSlug,
   getSiteByIdOrSlug,
+  updateInteractiveComponent,
 } from "@/lib/backyStore";
+import {
+  extractFrontendContractComponents,
+  planFrontendComponentAdoption,
+  validateFrontendComponentContractImport,
+  type ExistingInteractiveComponentContractLike,
+  type FrontendComponentAdoptionItem,
+  type FrontendComponentContractIssue,
+  type NormalizedFrontendContractComponent,
+} from "@/lib/frontendComponentContractImport";
 import {
   recordSiteCacheInvalidation,
   type PublicCacheInvalidation,
@@ -681,6 +693,27 @@ const demoTemplateResource = (
     : null;
 };
 
+type ImportedComponentsSummary = {
+  count: number;
+  created: number;
+  updated: number;
+  unchanged: number;
+  adopted: string[];
+  componentKeys: string[];
+};
+
+const parseAdoptFingerprints = (value: unknown): Record<string, string> => {
+  const record = recordValue(value);
+  if (!record) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(record)) {
+    if (typeof v === "string" && v.trim()) {
+      out[k] = v.trim();
+    }
+  }
+  return out;
+};
+
 const responseForSite = (
   requestId: string,
   site: Pick<
@@ -689,6 +722,7 @@ const responseForSite = (
   >,
   options: {
     cacheInvalidation?: PublicCacheInvalidation | null;
+    importedComponents?: ImportedComponentsSummary | null;
   } = {},
 ) => {
   const frontendDesign =
@@ -727,6 +761,9 @@ const responseForSite = (
         "Use the templates endpoint to list clone-ready page, blog, form, product, collection, and section templates.",
         "New page, blog, form, product, and section generation can use this contract as its site design source.",
       ],
+      ...(options.importedComponents
+        ? { importedComponents: options.importedComponents }
+        : {}),
       ...(options.cacheInvalidation
         ? { cacheInvalidation: options.cacheInvalidation }
         : {}),
@@ -1011,29 +1048,293 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
 
       if (action === "import-frontend-contract") {
         const imported = frontendDesignImportPayload(body);
-        if (!imported) {
+        const rawComponents = extractFrontendContractComponents(body, imported?.input);
+        if (!imported && !rawComponents) {
           return errorResponse(
             400,
             "VALIDATION_ERROR",
-            "frontendDesign, contract, design, or manifest.site.frontendDesign is required for frontend contract import",
+            "frontendDesign, contract, design, manifest.site.frontendDesign, or components is required for frontend contract import",
             requestId,
           );
         }
 
-        if (Object.prototype.hasOwnProperty.call(imported.input, 'runtime')) {
+        const dryRun = body.dryRun === true;
+        const adopt = body.adopt === true;
+        const adoptFingerprints = parseAdoptFingerprints(body.adoptFingerprints);
+
+        let validatedComponents: NormalizedFrontendContractComponent[] | null = null;
+        if (rawComponents !== null) {
+          const componentAccess = await requireAdminAccess(request, requestId, {
+            permission: "pages.edit",
+          });
+          if (componentAccess instanceof NextResponse) return componentAccess;
+
+          const validation = validateFrontendComponentContractImport(rawComponents, site.id);
+          if (!validation.ok) {
+            return NextResponse.json(
+              {
+                success: false,
+                requestId,
+                error: {
+                  code: "FRONTEND_COMPONENT_CONTRACT_INVALID",
+                  message: "Frontend component contract validation failed",
+                  issues: validation.issues,
+                },
+              },
+              { status: 422 },
+            );
+          }
+          validatedComponents = validation.components;
+        }
+
+        if (imported && Object.prototype.hasOwnProperty.call(imported.input, 'runtime')) {
           try { normalizeFrontendRuntimeDeclaration(imported.input.runtime); }
           catch (cause) { return errorResponse(400, 'INVALID_FRONTEND_RUNTIME', cause instanceof Error ? cause.message : 'Invalid runtime declaration.', requestId); }
         }
-        const frontendDesign = normalizeFrontendDesignContract(imported.input, {
-          fallback: site.settings.frontendDesign,
-          updatedAt,
-        });
-        const updated = await persistRepositoryFrontendDesign(
-          site,
-          site.settings,
-          frontendDesign,
-        { source: "frontendDesign.import", actorId: access.session?.user.id, requestId },
-        );
+        const frontendDesign = imported
+          ? normalizeFrontendDesignContract(imported.input, {
+              fallback: site.settings.frontendDesign,
+              updatedAt,
+            })
+          : (site.settings.frontendDesign || emptyFrontendDesignContract());
+
+        if (dryRun) {
+          const existingByIdentity = new Map<string, ExistingInteractiveComponentContractLike>();
+          if (validatedComponents !== null) {
+            for (const comp of validatedComponents) {
+              const existing = await repositories.interactiveComponents.getByKeyVersion(
+                site.id,
+                comp.componentKey,
+                comp.version,
+              );
+              if (existing) {
+                existingByIdentity.set(`${comp.componentKey}@${comp.version}`, existing);
+              }
+            }
+          }
+          const plan = validatedComponents !== null
+            ? planFrontendComponentAdoption(existingByIdentity, validatedComponents, {
+                adopt,
+                adoptFingerprints,
+              })
+            : null;
+          return NextResponse.json({
+            success: true,
+            requestId,
+            data: {
+              site: { id: site.id, slug: site.slug, name: site.name, customDomain: site.customDomain },
+              dryRun: true,
+              adopt,
+              summary: plan
+                ? {
+                    count: validatedComponents!.length,
+                    create: plan.toCreate.length,
+                    adopt: plan.diff.filter((d) => d.action === "adopt").length,
+                    unchanged: plan.unchanged.length,
+                  }
+                : { count: 0, create: 0, adopt: 0, unchanged: 0 },
+              diff: plan?.diff || [],
+            },
+          });
+        }
+
+        let updated: Site = site;
+        let importedComponents: ImportedComponentsSummary | null = null;
+        const adoptedRecords: Array<{ item: FrontendComponentAdoptionItem; updatedId: string; after: unknown }> = [];
+
+        if (validatedComponents !== null) {
+          const actorId = access.session?.user.id ?? null;
+          const withLock = repositories.templateRevisions.withCompositionImportLock;
+          if (!withLock) {
+            return errorResponse(
+              500,
+              "ATOMIC_IMPORT_UNAVAILABLE",
+              "Transactional component import lock is unavailable on this database adapter.",
+              requestId,
+            );
+          }
+          const result = await withLock(
+            site.id,
+            async (txRepos): Promise<
+              | { status: 422 | 409; code: string; message: string; conflictIssues: FrontendComponentContractIssue[] }
+              | { site: Site; importedComponents: ImportedComponentsSummary }
+            > => {
+              const existingByIdentity = new Map<string, ExistingInteractiveComponentContractLike>();
+              for (const comp of validatedComponents!) {
+                const existing = await txRepos.interactiveComponents.getByKeyVersion(
+                  site.id,
+                  comp.componentKey,
+                  comp.version,
+                );
+                if (existing) {
+                  existingByIdentity.set(`${comp.componentKey}@${comp.version}`, existing);
+                }
+              }
+
+              const plan = planFrontendComponentAdoption(
+                existingByIdentity,
+                validatedComponents!,
+                { adopt, adoptFingerprints },
+              );
+              if (plan.versionConflicts.length > 0) {
+                return {
+                  status: 422,
+                  code: "FRONTEND_COMPONENT_CONTRACT_INVALID",
+                  message: "Frontend component contract validation failed",
+                  conflictIssues: plan.versionConflicts,
+                };
+              }
+              if (plan.fingerprintMismatches.length > 0) {
+                return {
+                  status: 409,
+                  code: "FRONTEND_COMPONENT_ADOPT_CONFLICT",
+                  message: "Stored component fingerprint mismatch; run --adopt --dry-run again to refresh fingerprints",
+                  conflictIssues: plan.fingerprintMismatches,
+                };
+              }
+
+              const committedSite = imported
+                ? await txRepos.templateRevisions.commitDesign({
+                    siteId: site.id,
+                    expectedDesignFingerprint: templateRevisionFingerprint(
+                      site.settings.frontendDesign ?? null,
+                    ),
+                    frontendDesign,
+                    source: "frontendDesign.import",
+                    actorId,
+                    requestId,
+                  })
+                : site;
+
+              let created = 0;
+              for (const comp of plan.toCreate) {
+                await txRepos.interactiveComponents.create({
+                  siteId: site.id,
+                  componentKey: comp.componentKey,
+                  version: comp.version,
+                  displayName: comp.displayName,
+                  type: comp.type,
+                  status: "disabled",
+                  reviewStatus: "in_review",
+                  renderMode: comp.renderMode,
+                  source: comp.source,
+                  description: comp.description,
+                  allowedDataScopes: comp.allowedDataScopes,
+                  requiredFields: comp.requiredFields,
+                  controls: comp.controls,
+                  fallback: comp.fallback,
+                  security: comp.security,
+                  integrity: comp.integrity,
+                  runtime: comp.runtime,
+                  dependencyMetadata: comp.dependencyMetadata,
+                  changelog: comp.changelog,
+                  createdBy: actorId || "frontend-contract-sync",
+                  updatedBy: actorId || "frontend-contract-sync",
+                  reviewedBy: null,
+                  reviewedAt: null,
+                });
+                created += 1;
+              }
+
+              const adoptedKeys: string[] = [];
+              for (const item of plan.toAdopt) {
+                const { existing, incoming } = item;
+                const updatedComponent = (await txRepos.interactiveComponents.update(
+                  site.id,
+                  incoming.componentKey,
+                  incoming.version,
+                  {
+                    displayName: incoming.displayName,
+                    type: incoming.type,
+                    // Preserve stored approval/active status on adoption
+                    status: (existing.status as "active" | "disabled" | "archived") || "disabled",
+                    reviewStatus: (existing.reviewStatus as "draft" | "in_review" | "approved" | "rejected") || "in_review",
+                    reviewedBy: existing.reviewedBy ?? null,
+                    reviewedAt: existing.reviewedAt ?? null,
+                    renderMode: incoming.renderMode,
+                    source: incoming.source,
+                    description: incoming.description,
+                    allowedDataScopes: incoming.allowedDataScopes,
+                    requiredFields: incoming.requiredFields,
+                    controls: incoming.controls,
+                    fallback: incoming.fallback,
+                    security: incoming.security,
+                    integrity: incoming.integrity,
+                    runtime: incoming.runtime,
+                    dependencyMetadata: incoming.dependencyMetadata,
+                    changelog: incoming.changelog,
+                    updatedBy: actorId || "frontend-contract-sync",
+                  },
+                )).item;
+                adoptedKeys.push(incoming.componentKey);
+                adoptedRecords.push({
+                  item,
+                  updatedId: updatedComponent.id,
+                  after: updatedComponent,
+                });
+              }
+
+              const componentKeys = validatedComponents!.map((c) => c.componentKey);
+              return {
+                site: committedSite,
+                importedComponents: {
+                  count: componentKeys.length,
+                  created,
+                  updated: adoptedKeys.length,
+                  unchanged: plan.unchanged.length,
+                  adopted: adoptedKeys,
+                  componentKeys,
+                },
+              };
+            },
+          );
+          if ("conflictIssues" in result) {
+            return NextResponse.json(
+              {
+                success: false,
+                requestId,
+                error: {
+                  code: result.code,
+                  message: result.message,
+                  issues: result.conflictIssues,
+                },
+              },
+              { status: result.status },
+            );
+          }
+          updated = result.site;
+          importedComponents = result.importedComponents;
+
+          for (const adoptedEntry of adoptedRecords) {
+            await recordAdminAudit({
+              repositories,
+              siteId: site.id,
+              teamId: site.teamId || null,
+              actorId,
+              entity: "interactiveComponent",
+              entityId: adoptedEntry.updatedId,
+              action: "interactiveComponent.adopt",
+              before: JSON.parse(JSON.stringify(adoptedEntry.item.existing)),
+              after: JSON.parse(JSON.stringify(adoptedEntry.after)),
+              metadata: {
+                componentKey: adoptedEntry.item.incoming.componentKey,
+                version: adoptedEntry.item.incoming.version,
+                storedFingerprint: adoptedEntry.item.storedFingerprint,
+                incomingFingerprint: adoptedEntry.item.incomingFingerprint,
+                changedFields: adoptedEntry.item.changedFields,
+              },
+              requestId,
+            });
+          }
+        } else {
+          updated = await persistRepositoryFrontendDesign(
+            site,
+            site.settings,
+            frontendDesign,
+            { source: "frontendDesign.import", actorId: access.session?.user.id, requestId },
+          );
+        }
+
         const cacheInvalidation = await recordSiteCacheInvalidation(
           repositories,
           {
@@ -1055,12 +1356,13 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
           after: frontendDesign,
           metadata: {
             action,
-            importSource: imported.source,
+            importSource: imported?.source || "components",
             status: frontendDesign.status,
             sourceType: frontendDesign.source.type,
             sourceLabel: frontendDesign.source.label || null,
             templateCount: frontendDesign.templates.length,
             editableBindingCount: frontendDesign.editableMap.length,
+            ...(importedComponents ? { importedComponentCount: importedComponents.count } : {}),
           },
           requestId,
         });
@@ -1073,10 +1375,11 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
           requestId,
           actor: access.session?.user.id,
           metadata: {
-            importSource: imported.source,
+            importSource: imported?.source || "components",
+            ...(importedComponents ? { importedComponentCount: importedComponents.count } : {}),
           },
         });
-        return responseForSite(requestId, updated, { cacheInvalidation });
+        return responseForSite(requestId, updated, { cacheInvalidation, importedComponents });
       }
 
       if (action === "capture-content-template") {
@@ -1254,24 +1557,126 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
 
     if (action === "import-frontend-contract") {
       const imported = frontendDesignImportPayload(body);
-      if (!imported) {
+      const rawComponents = extractFrontendContractComponents(body, imported?.input);
+      if (!imported && !rawComponents) {
         return errorResponse(
           400,
           "VALIDATION_ERROR",
-          "frontendDesign, contract, design, or manifest.site.frontendDesign is required for frontend contract import",
+          "frontendDesign, contract, design, manifest.site.frontendDesign, or components is required for frontend contract import",
           requestId,
         );
       }
 
-      if (Object.prototype.hasOwnProperty.call(imported.input, 'runtime')) {
+      const dryRun = body.dryRun === true;
+      const adopt = body.adopt === true;
+      const adoptFingerprints = parseAdoptFingerprints(body.adoptFingerprints);
+
+      let validatedComponents: NormalizedFrontendContractComponent[] | null = null;
+      if (rawComponents !== null) {
+        const componentAccess = await requireAdminAccess(request, requestId, {
+          permission: "pages.edit",
+        });
+        if (componentAccess instanceof NextResponse) return componentAccess;
+
+        const validation = validateFrontendComponentContractImport(rawComponents, site.id);
+        if (!validation.ok) {
+          return NextResponse.json(
+            {
+              success: false,
+              requestId,
+              error: {
+                code: "FRONTEND_COMPONENT_CONTRACT_INVALID",
+                message: "Frontend component contract validation failed",
+                issues: validation.issues,
+              },
+            },
+            { status: 422 },
+          );
+        }
+        validatedComponents = validation.components;
+      }
+
+      if (imported && Object.prototype.hasOwnProperty.call(imported.input, 'runtime')) {
         try { normalizeFrontendRuntimeDeclaration(imported.input.runtime); }
         catch (cause) { return errorResponse(400, 'INVALID_FRONTEND_RUNTIME', cause instanceof Error ? cause.message : 'Invalid runtime declaration.', requestId); }
       }
-      const frontendDesign = normalizeFrontendDesignContract(imported.input, {
-        fallback: site.settings?.frontendDesign,
-        updatedAt,
-      });
-      const updated = await persistFrontendDesignWithHistory(site as unknown as Site, frontendDesign, { source: "frontendDesign.import", actorId: access.session?.user.id, requestId });
+      const frontendDesign = imported
+        ? normalizeFrontendDesignContract(imported.input, {
+            fallback: site.settings?.frontendDesign,
+            updatedAt,
+          })
+        : (site.settings?.frontendDesign || emptyFrontendDesignContract());
+
+      const existingByIdentity = new Map<string, ExistingInteractiveComponentContractLike>();
+      if (validatedComponents !== null) {
+        for (const comp of validatedComponents) {
+          const existing = getInteractiveComponent(site.id, comp.componentKey, comp.version);
+          if (existing) {
+            existingByIdentity.set(`${comp.componentKey}@${comp.version}`, existing);
+          }
+        }
+      }
+
+      const plan = validatedComponents !== null
+        ? planFrontendComponentAdoption(existingByIdentity, validatedComponents, {
+            adopt,
+            adoptFingerprints,
+          })
+        : null;
+
+      if (dryRun) {
+        return NextResponse.json({
+          success: true,
+          requestId,
+          data: {
+            site: { id: site.id, slug: site.slug, name: site.name, customDomain: site.customDomain },
+            dryRun: true,
+            adopt,
+            summary: plan
+              ? {
+                  count: validatedComponents!.length,
+                  create: plan.toCreate.length,
+                  adopt: plan.diff.filter((d) => d.action === "adopt").length,
+                  unchanged: plan.unchanged.length,
+                }
+              : { count: 0, create: 0, adopt: 0, unchanged: 0 },
+            diff: plan?.diff || [],
+          },
+        });
+      }
+
+      if (plan && plan.versionConflicts.length > 0) {
+        return NextResponse.json(
+          {
+            success: false,
+            requestId,
+            error: {
+              code: "FRONTEND_COMPONENT_CONTRACT_INVALID",
+              message: "Frontend component contract validation failed",
+              issues: plan.versionConflicts,
+            },
+          },
+          { status: 422 },
+        );
+      }
+      if (plan && plan.fingerprintMismatches.length > 0) {
+        return NextResponse.json(
+          {
+            success: false,
+            requestId,
+            error: {
+              code: "FRONTEND_COMPONENT_ADOPT_CONFLICT",
+              message: "Stored component fingerprint mismatch; run --adopt --dry-run again to refresh fingerprints",
+              issues: plan.fingerprintMismatches,
+            },
+          },
+          { status: 409 },
+        );
+      }
+
+      const updated = imported
+        ? await persistFrontendDesignWithHistory(site as unknown as Site, frontendDesign, { source: "frontendDesign.import", actorId: access.session?.user.id, requestId })
+        : (site as unknown as Site);
 
       if (!updated) {
         return errorResponse(
@@ -1281,6 +1686,82 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
           requestId,
         );
       }
+
+      let importedComponents: ImportedComponentsSummary | null = null;
+      if (validatedComponents !== null && plan) {
+        let created = 0;
+        const adoptedKeys: string[] = [];
+        const actor = access.session?.user.id || "frontend-contract-sync";
+
+        for (const comp of plan.toCreate) {
+          createInteractiveComponent(site.id, {
+            ...comp,
+            status: "disabled",
+            reviewStatus: "in_review",
+            createdBy: actor,
+            updatedBy: actor,
+            reviewedBy: null,
+            reviewedAt: null,
+          });
+          created += 1;
+        }
+
+        for (const item of plan.toAdopt) {
+          const { existing, incoming } = item;
+          const updatedComp = updateInteractiveComponent(site.id, incoming.componentKey, incoming.version, {
+            displayName: incoming.displayName,
+            type: incoming.type,
+            status: (existing.status as "active" | "disabled" | "archived") || "disabled",
+            reviewStatus: (existing.reviewStatus as "draft" | "in_review" | "approved" | "rejected") || "in_review",
+            reviewedBy: existing.reviewedBy ?? null,
+            reviewedAt: existing.reviewedAt ?? null,
+            renderMode: incoming.renderMode,
+            source: incoming.source,
+            description: incoming.description,
+            allowedDataScopes: incoming.allowedDataScopes,
+            requiredFields: incoming.requiredFields,
+            controls: incoming.controls,
+            fallback: incoming.fallback,
+            security: incoming.security,
+            integrity: incoming.integrity,
+            runtime: incoming.runtime,
+            dependencyMetadata: incoming.dependencyMetadata,
+            changelog: incoming.changelog,
+            updatedBy: actor,
+          });
+          adoptedKeys.push(incoming.componentKey);
+          if (updatedComp) {
+            await recordAdminAudit({
+              siteId: site.id,
+              actorId: actor,
+              entity: "interactiveComponent",
+              entityId: updatedComp.id,
+              action: "interactiveComponent.adopt",
+              before: JSON.parse(JSON.stringify(existing)),
+              after: JSON.parse(JSON.stringify(updatedComp)),
+              metadata: {
+                componentKey: incoming.componentKey,
+                version: incoming.version,
+                storedFingerprint: item.storedFingerprint,
+                incomingFingerprint: item.incomingFingerprint,
+                changedFields: item.changedFields,
+              },
+              requestId,
+            });
+          }
+        }
+
+        const componentKeys = validatedComponents.map((c) => c.componentKey);
+        importedComponents = {
+          count: componentKeys.length,
+          created,
+          updated: adoptedKeys.length,
+          unchanged: plan.unchanged.length,
+          adopted: adoptedKeys,
+          componentKeys,
+        };
+      }
+
       await recordAdminAudit({
         siteId: site.id,
         entity: "site",
@@ -1290,12 +1771,13 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
         after: frontendDesign,
         metadata: {
           action,
-          importSource: imported.source,
+          importSource: imported?.source || "components",
           status: frontendDesign.status,
           sourceType: frontendDesign.source.type,
           sourceLabel: frontendDesign.source.label || null,
           templateCount: frontendDesign.templates.length,
           editableBindingCount: frontendDesign.editableMap.length,
+          ...(importedComponents ? { importedComponentCount: importedComponents.count } : {}),
         },
         requestId,
       });
@@ -1307,11 +1789,12 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
         requestId,
         actor: access.session?.user.id,
         metadata: {
-          importSource: imported.source,
+          importSource: imported?.source || "components",
+          ...(importedComponents ? { importedComponentCount: importedComponents.count } : {}),
         },
       });
 
-      return responseForSite(requestId, updated as unknown as Site);
+      return responseForSite(requestId, updated as unknown as Site, { importedComponents });
     }
 
     if (action === "capture-content-template") {
