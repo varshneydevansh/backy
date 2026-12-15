@@ -65,6 +65,28 @@ const isSyncedInstanceForSection = (element: JsonRecord, section: ReusableSectio
   return meta.sectionId === section.id || meta.sectionId === section.slug || meta.slug === section.slug;
 };
 
+const isDetachedInstanceForSection = (element: JsonRecord, section: ReusableSectionSource): boolean => {
+  const meta = reusableSectionMeta(element);
+  if (!meta || meta.mode !== 'detached') return false;
+  if (meta.siteId !== undefined && meta.siteId !== section.siteId) return false;
+  return meta.sectionId === section.id || meta.sectionId === section.slug || meta.slug === section.slug;
+};
+
+const countDetachedElements = (elements: JsonRecord[], section: ReusableSectionSource): number => (
+  elements.reduce((total, element) => {
+    const selfCount = isDetachedInstanceForSection(element, section) ? 1 : 0;
+    const childCount = Array.isArray(element.children)
+      ? countDetachedElements(element.children.filter(isRecord), section)
+      : 0;
+    return total + selfCount + childCount;
+  }, 0)
+);
+
+export const countDetachedInstancesInContent = (
+  content: unknown,
+  section: ReusableSectionSource,
+): number => countDetachedElements(contentElements(content), section);
+
 const withUpdatedContentElements = (content: unknown, elements: JsonRecord[]): unknown => {
   if (!isRecord(content)) return content;
   const nextContent: JsonRecord = {

@@ -4910,11 +4910,15 @@ export interface ReusableSectionInstancesRefreshResult {
     id: string;
     title: string;
     slug: string;
+    status?: string;
     refreshed: number;
+    detached?: number;
   }>;
   totals: {
     targets: number;
     instances: number;
+    detached?: number;
+    publishedTargets?: number;
   };
   cacheInvalidation?: unknown;
 }

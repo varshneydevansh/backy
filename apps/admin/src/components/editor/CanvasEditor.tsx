@@ -5380,7 +5380,8 @@ export function CanvasEditor({
   const selectedBreakpointOverride = breakpoint !== 'desktop'
     ? baseSelectedElement?.responsive?.[breakpoint]
     : undefined;
-  const selectedReusableSectionMeta = getReusableSectionInstanceMeta(baseSelectedElement?.props?.reusableSection);
+  const rawReusableSectionMeta = getReusableSectionInstanceMeta(baseSelectedElement?.props?.reusableSection);
+  const selectedReusableSectionMeta = rawReusableSectionMeta?.mode === 'detached' ? null : rawReusableSectionMeta;
   const selectedReusableSectionSource = selectedReusableSectionMeta
     ? reusableSections.find((section) => section.id === selectedReusableSectionMeta.sectionId)
     : undefined;
@@ -6707,7 +6708,10 @@ export function CanvasEditor({
     updateElementsWithHistory((currentElements) => {
       const result = updateElementById(currentElements, selectedId, (element) => {
         const nextProps = { ...(element.props || {}) };
-        delete nextProps.reusableSection;
+        nextProps.reusableSection = {
+          ...(isPlainRecord(element.props?.reusableSection) ? element.props.reusableSection : {}),
+          mode: 'detached',
+        };
         return {
           ...element,
           props: nextProps,

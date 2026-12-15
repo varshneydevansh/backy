@@ -670,6 +670,14 @@ async function main() {
       assert.equal(webhookPatch.status, 200, `Failed to configure site-demo webhook: ${JSON.stringify(webhookPatch)}`);
     }
 
+    const enabledTests = new Set(
+      (process.env.BACKY_E2E_TESTS || '1,2,3,4')
+        .split(',')
+        .map((v) => Number(v.trim()))
+        .filter((v) => Number.isFinite(v) && v > 0),
+    );
+
+    if (enabledTests.has(1)) {
     // =========================================================================
     // TEST 1: BLOG POST E2E (Create -> Publish -> Verify -> Edit -> Verify -> Withdraw -> Verify Gone)
     // =========================================================================
@@ -801,7 +809,9 @@ async function main() {
     const blogIndexAfterWithdraw = await cdp.getText();
     assert(!blogIndexAfterWithdraw.includes(updatedTitle), 'Withdrawn post still appears on /blog');
     console.log('[test 1] PASS: Blog post create -> publish -> edit -> withdraw verified.');
+    }
 
+    if (enabledTests.has(2)) {
     // =========================================================================
     // TEST 2: PAGE WITH 3 REGISTERED FRONTEND COMPONENTS E2E
     // =========================================================================
@@ -1185,7 +1195,9 @@ async function main() {
       { label: `withdrawn page 404 at ${frontendPageUrl}` },
     );
     console.log('[test 2] PASS: 3-component page create -> publish -> edit -> withdraw verified.');
+    }
 
+    if (enabledTests.has(3)) {
     // =========================================================================
     // TEST 3: PHASE 2 COMPONENT CONTRACT IMPORT (AUTH, ATOMIC 422, 10-COMPONENT SYNC, NO SELF-APPROVAL, VERSION CONFLICT)
     // =========================================================================
@@ -1530,6 +1542,374 @@ async function main() {
     }
 
     console.log('[test 3] PASS: Phase 2 component contract import (403 auth, atomic 422, 10-component sync + no self-approval + idempotent re-sync, 422 version conflict, --adopt 422/409/200 + audit) verified.');
+    }
+
+    if (enabledTests.has(4)) {
+    // =========================================================================
+    // TEST 4: PHASE 3 REUSABLE SECTIONS (Sync, Detach, Draft, 409 Stale Preview, Live Revalidation)
+    // =========================================================================
+    console.log('[test 4] Running Phase 3 reusable sections E2E...');
+    const p3Suffix = randomUUID().slice(0, 8);
+    const sectionSlug = `phase3-banner-${p3Suffix}`;
+    const sectionName = `Phase 3 Banner ${p3Suffix}`;
+    const v1Text = `Phase3 Reusable Banner v1 ${p3Suffix}`;
+    const v2Text = `Phase3 Reusable Banner v2 ${p3Suffix}`;
+    const v3Text = `Phase3 Reusable Banner v3 ${p3Suffix}`;
+    const sectionRootId = `p3-root-${p3Suffix}`;
+    const makeSectionContent = (bannerText) => ({
+      canvasSize: { width: 1200, height: 320 },
+      elements: [
+        {
+          id: sectionRootId,
+          type: 'section',
+          name: sectionName,
+          x: 0,
+          y: 0,
+          width: 1200,
+          height: 320,
+          zIndex: 1,
+          props: { content: bannerText },
+          styles: { backgroundColor: '#ffffff', padding: 32 },
+          children: [
+            {
+              id: `p3-heading-${p3Suffix}`,
+              type: 'heading',
+              name: 'Banner heading',
+              parentId: sectionRootId,
+              x: 40,
+              y: 40,
+              width: 800,
+              height: 64,
+              zIndex: 2,
+              props: { content: bannerText, level: 'h2' },
+              styles: { fontSize: 32, fontWeight: 700, color: '#111827' },
+            },
+          ],
+        },
+      ],
+    });
+
+    // 4a. Create reusable section v1
+    const createSectionRes = await cdp.evaluate(`(async () => {
+      const r = await fetch(${JSON.stringify(`${apiOrigin}/api/admin/sites/${encodeURIComponent(siteId)}/reusable-sections`)}, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          name: ${JSON.stringify(sectionName)},
+          slug: ${JSON.stringify(sectionSlug)},
+          description: 'Phase 3 E2E reusable section',
+          category: 'general',
+          status: 'active',
+          tags: ['phase-3'],
+          content: ${JSON.stringify(makeSectionContent(v1Text))},
+        }),
+      });
+      return { status: r.status, body: await r.json().catch(() => null) };
+    })()`);
+    assert(
+      createSectionRes.status === 200 || createSectionRes.status === 201,
+      `Failed to create reusable section: ${JSON.stringify(createSectionRes)}`,
+    );
+    const createdSection = createSectionRes.body?.data?.section;
+    assert(createdSection?.id, `Missing created reusable section ID: ${JSON.stringify(createSectionRes)}`);
+
+    const makeInstanceElement = (instanceId, y, mode) => ({
+      id: instanceId,
+      type: 'section',
+      name: `${sectionName} (${mode})`,
+      x: 0,
+      y,
+      width: 1200,
+      height: 320,
+      zIndex: y === 0 ? 1 : 2,
+      props: {
+        content: v1Text,
+        reusableSection: {
+          mode,
+          siteId,
+          sectionId: createdSection.id,
+          slug: createdSection.slug,
+          name: createdSection.name,
+          sourceUpdatedAt: createdSection.updatedAt,
+          rootIndex: 0,
+          sourceElementId: sectionRootId,
+        },
+      },
+      styles: { backgroundColor: '#ffffff', padding: 32 },
+      children: [
+        {
+          id: `${instanceId}-heading`,
+          type: 'heading',
+          name: 'Banner heading',
+          parentId: instanceId,
+          x: 40,
+          y: 40,
+          width: 800,
+          height: 64,
+          zIndex: 2,
+          props: { content: v1Text, level: 'h2' },
+          styles: { fontSize: 32, fontWeight: 700, color: '#111827' },
+        },
+      ],
+    });
+
+    // 4b. Create published page (1 linked + 1 detached), draft page (1 linked), and published blog post (1 linked)
+    const pubPageSlug = `phase3-pub-page-${p3Suffix}`;
+    const draftPageSlug = `phase3-draft-page-${p3Suffix}`;
+    const pubPostSlug = `phase3-pub-post-${p3Suffix}`;
+
+    const createPubPageRes = await cdp.evaluate(`(async () => {
+      const r = await fetch(${JSON.stringify(`${apiOrigin}/api/admin/sites/${encodeURIComponent(siteId)}/pages`)}, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          title: ${JSON.stringify(`Phase 3 Published Page ${p3Suffix}`)},
+          slug: ${JSON.stringify(pubPageSlug)},
+          status: 'published',
+          content: {
+            canvasSize: { width: 1200, height: 800 },
+            elements: [
+              ${JSON.stringify(makeInstanceElement(`p3-pub-linked-${p3Suffix}`, 0, 'synced'))},
+              ${JSON.stringify(makeInstanceElement(`p3-pub-detached-${p3Suffix}`, 360, 'detached'))},
+            ],
+          },
+        }),
+      });
+      return { status: r.status, body: await r.json().catch(() => null) };
+    })()`);
+    assert(
+      createPubPageRes.status === 200 || createPubPageRes.status === 201,
+      `Failed to create published page for Test 4: ${JSON.stringify(createPubPageRes)}`,
+    );
+    const pubPageId = createPubPageRes.body?.data?.page?.id;
+    assert(pubPageId, `Missing pubPageId: ${JSON.stringify(createPubPageRes)}`);
+
+    const createDraftPageRes = await cdp.evaluate(`(async () => {
+      const r = await fetch(${JSON.stringify(`${apiOrigin}/api/admin/sites/${encodeURIComponent(siteId)}/pages`)}, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          title: ${JSON.stringify(`Phase 3 Draft Page ${p3Suffix}`)},
+          slug: ${JSON.stringify(draftPageSlug)},
+          status: 'draft',
+          content: {
+            canvasSize: { width: 1200, height: 480 },
+            elements: [${JSON.stringify(makeInstanceElement(`p3-draft-linked-${p3Suffix}`, 0, 'synced'))}],
+          },
+        }),
+      });
+      return { status: r.status, body: await r.json().catch(() => null) };
+    })()`);
+    assert(
+      createDraftPageRes.status === 200 || createDraftPageRes.status === 201,
+      `Failed to create draft page for Test 4: ${JSON.stringify(createDraftPageRes)}`,
+    );
+    const draftPageId = createDraftPageRes.body?.data?.page?.id;
+    assert(draftPageId, `Missing draftPageId: ${JSON.stringify(createDraftPageRes)}`);
+
+    const createPubPostRes = await cdp.evaluate(`(async () => {
+      const r = await fetch(${JSON.stringify(`${apiOrigin}/api/admin/sites/${encodeURIComponent(siteId)}/blog`)}, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          title: ${JSON.stringify(`Phase 3 Published Post ${p3Suffix}`)},
+          slug: ${JSON.stringify(pubPostSlug)},
+          excerpt: 'Phase 3 reusable section blog post test',
+          status: 'published',
+          content: {
+            canvasSize: { width: 1200, height: 480 },
+            elements: [${JSON.stringify(makeInstanceElement(`p3-post-linked-${p3Suffix}`, 0, 'synced'))}],
+          },
+        }),
+      });
+      return { status: r.status, body: await r.json().catch(() => null) };
+    })()`);
+    assert(
+      createPubPostRes.status === 200 || createPubPostRes.status === 201,
+      `Failed to create published post for Test 4: ${JSON.stringify(createPubPostRes)}`,
+    );
+    const pubPostId = createPubPostRes.body?.data?.post?.id;
+    assert(pubPostId, `Missing pubPostId: ${JSON.stringify(createPubPostRes)}`);
+
+    // 4c. Verify Blog Write mode shows the Layout hint
+    await cdp.goto(`${adminOrigin}/blog/${pubPostId}`);
+    await waitForCondition(
+      () => cdp.evaluate(`(() => {
+        const el = document.querySelector('[data-testid="blog-write-reusable-section-hint"]');
+        return Boolean(el && (el.textContent || '').includes('To insert a saved section, switch to Layout'));
+      })()`),
+      { timeoutMs: 25000, label: 'blog write mode saved section hint' },
+    );
+
+    // 4d. Verify initial live render on frontend (published page & post render v1; draft page is 404)
+    const p3PubPageUrl = `${frontendOrigin}/${pubPageSlug}`;
+    const p3DraftPageUrl = `${frontendOrigin}/${draftPageSlug}`;
+    const p3PubPostUrl = `${frontendOrigin}/blog/${pubPostSlug}`;
+    checkedUrls.push(p3PubPageUrl, p3DraftPageUrl, p3PubPostUrl);
+
+    await verifyFrontendHttp(
+      p3PubPageUrl,
+      ({ status, text }) => status === 200 && text.includes(v1Text),
+      { label: `initial published page ${pubPageSlug} renders v1` },
+    );
+    await verifyFrontendHttp(
+      p3PubPostUrl,
+      ({ status, text }) => status === 200 && text.includes(v1Text),
+      { label: `initial published post ${pubPostSlug} renders v1` },
+    );
+    const initialDraftRes = await fetch(p3DraftPageUrl);
+    assert.equal(initialDraftRes.status, 404, `Draft page should be 404 before propagation, got ${initialDraftRes.status}`);
+
+    // 4e. Edit & save reusable section -> v2 (live targets must NOT auto-update yet)
+    const patchV2Res = await cdp.evaluate(`(async () => {
+      const r = await fetch(${JSON.stringify(`${apiOrigin}/api/admin/sites/${encodeURIComponent(siteId)}/reusable-sections/${createdSection.id}`)}, {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ content: ${JSON.stringify(makeSectionContent(v2Text))} }),
+      });
+      return { status: r.status, body: await r.json().catch(() => null) };
+    })()`);
+    assert.equal(patchV2Res.status, 200, `Failed to update reusable section to v2: ${JSON.stringify(patchV2Res)}`);
+
+    const beforePropPage = await fetch(p3PubPageUrl);
+    const beforePropPageHtml = await beforePropPage.text();
+    assert(beforePropPageHtml.includes(v1Text) && !beforePropPageHtml.includes(v2Text), 'Published page must still render v1 before propagation');
+
+    // 4f. Open /reusable-sections?sectionId=... and verify inline stale badge outside collapsed panel
+    await cdp.goto(`${adminOrigin}/reusable-sections?sectionId=${encodeURIComponent(createdSection.id)}`);
+    await waitForCondition(
+      () => cdp.evaluate(`(() => {
+        const badge = document.querySelector('[data-testid="reusable-section-stale-badge"]');
+        const details = document.querySelector('[data-testid="reusable-sections-workflows-details"]');
+        return Boolean(badge && (badge.textContent || '').includes('3 linked copies are out of date') && details && !details.open);
+      })()`),
+      { timeoutMs: 25000, label: 'inline stale badge visible outside collapsed workflows panel' },
+    );
+
+    // Click "Review & update" -> opens workflows panel and runs dry-run preview
+    await cdp.click('[data-testid="reusable-section-stale-review"]');
+    await waitForCondition(
+      () => cdp.evaluate(`(() => {
+        const preview = document.querySelector('[data-testid="reusable-section-propagation-preview"]');
+        const liveWarning = document.querySelector('[data-testid="reusable-section-propagation-live-warning"]');
+        return Boolean(preview && liveWarning);
+      })()`),
+      { timeoutMs: 25000, label: 'propagation preview with published-target live warning' },
+    );
+
+    const previewCheck = await cdp.evaluate(`(() => {
+      const pubPageRow = document.querySelector('[data-testid="reusable-section-propagation-target-page-${pubPageId}"]')?.textContent || '';
+      const draftPageRow = document.querySelector('[data-testid="reusable-section-propagation-target-page-${draftPageId}"]')?.textContent || '';
+      const pubPostRow = document.querySelector('[data-testid="reusable-section-propagation-target-post-${pubPostId}"]')?.textContent || '';
+      const liveWarning = document.querySelector('[data-testid="reusable-section-propagation-live-warning"]')?.textContent || '';
+      return { pubPageRow, draftPageRow, pubPostRow, liveWarning };
+    })()`);
+    assert(previewCheck.liveWarning.includes('will change the live site'), `Expected live-site warning in preview: ${JSON.stringify(previewCheck)}`);
+    assert(
+      previewCheck.pubPageRow.includes('published') &&
+        previewCheck.pubPageRow.includes('will change the live site') &&
+        previewCheck.pubPageRow.includes('1 refreshed, 1 detached skipped'),
+      `Unexpected published page preview row: ${previewCheck.pubPageRow}`,
+    );
+    assert(
+      previewCheck.pubPostRow.includes('published') &&
+        previewCheck.pubPostRow.includes('will change the live site') &&
+        previewCheck.pubPostRow.includes('1 refreshed, 0 detached skipped'),
+      `Unexpected published post preview row: ${previewCheck.pubPostRow}`,
+    );
+    assert(
+      previewCheck.draftPageRow.includes('draft') &&
+        !previewCheck.draftPageRow.includes('will change the live site') &&
+        previewCheck.draftPageRow.includes('1 refreshed, 0 detached skipped'),
+      `Unexpected draft page preview row: ${previewCheck.draftPageRow}`,
+    );
+
+    // 4g. Stale-preview 409 case: edit section again -> v3, then click Refresh instances -> 409
+    const patchV3Res = await cdp.evaluate(`(async () => {
+      const r = await fetch(${JSON.stringify(`${apiOrigin}/api/admin/sites/${encodeURIComponent(siteId)}/reusable-sections/${createdSection.id}`)}, {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ content: ${JSON.stringify(makeSectionContent(v3Text))} }),
+      });
+      return { status: r.status, body: await r.json().catch(() => null) };
+    })()`);
+    assert.equal(patchV3Res.status, 200, `Failed to update reusable section to v3: ${JSON.stringify(patchV3Res)}`);
+
+    await cdp.click('[data-testid="reusable-section-workflow-refresh-instances"]');
+    await waitForCondition(
+      () => cdp.evaluate(`(() => {
+        const preview = document.querySelector('[data-testid="reusable-section-propagation-preview"]');
+        const conflict = document.querySelector('[data-testid="reusable-section-propagation-conflict"]');
+        const rerun = document.querySelector('[data-testid="reusable-section-propagation-rerun"]');
+        return Boolean(
+          preview &&
+          conflict &&
+          rerun &&
+          (conflict.textContent || '').includes('This section or its pages changed since the preview — run the preview again')
+        );
+      })()`),
+      { timeoutMs: 25000, label: '409 stale-preview conflict prompt with old preview kept visible' },
+    );
+
+    // Confirm nothing was written on 409
+    const after409Page = await fetch(p3PubPageUrl);
+    const after409PageHtml = await after409Page.text();
+    assert(
+      after409PageHtml.includes(v1Text) && !after409PageHtml.includes(v2Text) && !after409PageHtml.includes(v3Text),
+      '409 conflict must not write any changes to published page',
+    );
+
+    // 4h. One-click re-dry-run -> then apply
+    await cdp.click('[data-testid="reusable-section-propagation-rerun"]');
+    await waitForCondition(
+      () => cdp.evaluate(`(() => {
+        const conflict = document.querySelector('[data-testid="reusable-section-propagation-conflict"]');
+        const refreshBtn = document.querySelector('[data-testid="reusable-section-workflow-refresh-instances"]');
+        return !conflict && Boolean(refreshBtn && !refreshBtn.disabled);
+      })()`),
+      { timeoutMs: 25000, label: 'conflict cleared and refresh button enabled after re-dry-run' },
+    );
+
+    await cdp.click('[data-testid="reusable-section-workflow-refresh-instances"]');
+    await waitForCondition(
+      () => cdp.evaluate(`!document.querySelector('[data-testid="reusable-section-propagation-preview"]') && !document.querySelector('[data-testid="reusable-section-stale-badge"]')`),
+      { timeoutMs: 25000, label: 'propagation apply completed and stale badge cleared' },
+    );
+
+    // 4i. Verify live site updated WITHOUT republishing, detached copy stayed v1, draft page updated in DB but stays draft & 404
+    await verifyFrontendHttp(
+      p3PubPageUrl,
+      ({ status, text }) => status === 200 && text.includes(v3Text) && text.includes(v1Text),
+      { label: `published page ${pubPageSlug} renders v3 for linked copy and retains v1 for detached copy` },
+    );
+    await verifyFrontendHttp(
+      p3PubPostUrl,
+      ({ status, text }) => status === 200 && text.includes(v3Text) && !text.includes(v1Text),
+      { label: `published blog post ${pubPostSlug} renders v3 without republishing` },
+    );
+
+    const draftAfterRes = await cdp.evaluate(`(async () => {
+      const r = await fetch(${JSON.stringify(`${apiOrigin}/api/admin/sites/${encodeURIComponent(siteId)}/pages/${draftPageId}`)}, { credentials: 'include' });
+      return { status: r.status, body: await r.json().catch(() => null) };
+    })()`);
+    assert.equal(draftAfterRes.status, 200, `Failed to fetch draft page after propagation: ${JSON.stringify(draftAfterRes)}`);
+    const draftPageAfter = draftAfterRes.body?.data?.page;
+    assert.equal(draftPageAfter?.status, 'draft', `Draft page must stay draft after propagation, got: ${draftPageAfter?.status}`);
+    assert(
+      JSON.stringify(draftPageAfter?.content || {}).includes(v3Text),
+      `Draft page content should be updated to v3 after propagation`,
+    );
+    const draftFrontendAfter = await fetch(p3DraftPageUrl);
+    assert.equal(draftFrontendAfter.status, 404, `Draft page must still be 404 on frontend after propagation, got ${draftFrontendAfter.status}`);
+
+    console.log('[test 4] PASS: Phase 3 reusable sections (inline stale badge, published/draft preview + detached count, 409 stale-preview recovery, live ISR propagation without republish, detached untouched, draft stays draft/404) verified.');
+    }
 
     console.log(JSON.stringify({
       ok: true,
@@ -1537,6 +1917,7 @@ async function main() {
         { name: 'blog-post-publish-edit-withdraw', status: 'PASS' },
         { name: 'page-3-registered-components-publish-edit-withdraw', status: 'PASS' },
         { name: 'phase2-component-contract-import', status: 'PASS' },
+        { name: 'reusable-section-sync-and-detach', status: 'PASS' },
       ],
       checkedUrls,
     }, null, 2));

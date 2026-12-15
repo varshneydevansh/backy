@@ -3439,6 +3439,14 @@ function EditBlogPostPage() {
                             >
                                 <div className="flex h-full min-h-0 flex-col">
                                     <ArticleModeSwitcher mode={authoringMode} onChange={setAuthoringMode} disabled={editorFormDisabled || isUsingLocalPostCopy} />
+                                    {authoringMode === 'write' ? (
+                                        <p
+                                            className="px-4 py-1.5 text-xs text-muted-foreground"
+                                            data-testid="blog-write-reusable-section-hint"
+                                        >
+                                            To insert a saved section, switch to Layout
+                                        </p>
+                                    ) : null}
                                     <div className="min-h-0 flex-1" hidden={authoringMode !== 'write'}>
                                         <BlogArticleWriter
                                             elements={canvasElements}

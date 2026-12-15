@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import type { SiteSettings } from '@backy-cms/core';
 import {
+  AdminContentApiError,
   createReusableSection,
   deleteReusableSection,
   exportReusableSections,
@@ -507,6 +508,8 @@ function ReusableSectionsRoute() {
   const [sectionVersions, setSectionVersions] = useState<ReusableSectionVersions | null>(null);
   const [sectionInstances, setSectionInstances] = useState<ReusableSectionInstancesReport | null>(null);
   const [propagationPreview, setPropagationPreview] = useState<ReusableSectionInstancesRefreshResult | null>(null);
+  const [propagationConflict, setPropagationConflict] = useState<string | null>(null);
+  const [propagationScopeKey, setPropagationScopeKey] = useState<string>('');
   const [sectionMetadata, setSectionMetadata] = useState<ReusableSectionMetadata | null>(null);
   const [metadataDraft, setMetadataDraft] = useState<SectionMetadataDraft>(() => metadataDraftFromLibrary(null));
   const [permissionMatrix, setPermissionMatrix] = useState<AdminUserPermissionMatrix | null>(null);
@@ -516,6 +519,7 @@ function ReusableSectionsRoute() {
   const [notice, setNotice] = useState<string | null>(null);
   const [pendingDeleteSection, setPendingDeleteSection] = useState<ReusableSection | null>(null);
   const handledDraftRouteRef = useRef('');
+  const workflowsDetailsRef = useRef<HTMLDetailsElement | null>(null);
 
   const activeSite = useMemo(
     () => sites.find((site) => siteMatchesIdentifier(site, selectedSiteId)) || sites[0],
@@ -1144,6 +1148,9 @@ function ReusableSectionsRoute() {
   const selectSection = (section: ReusableSection | null) => {
     setSelectedSectionId(section?.id || null);
     setFormFromSection(section);
+    setPropagationPreview(null);
+    setPropagationConflict(null);
+    setPropagationScopeKey('');
     updateRouteSearch({ sectionId: section?.id || null });
   };
 
@@ -1325,24 +1332,46 @@ function ReusableSectionsRoute() {
     }
 
     if (!dryRun && !canApplyReusableSectionPropagation(propagationPreview, activeSection.siteId, activeSection.id)) { setError('Run and review the dry-run preview before refreshing instances.'); return; }
+    const scopeSeparator = propagationScopeKey.indexOf(':');
+    const scopeFilter = scopeSeparator > 0
+      ? {
+          targetType: propagationScopeKey.slice(0, scopeSeparator) as 'page' | 'post' | 'product',
+          targetId: propagationScopeKey.slice(scopeSeparator + 1),
+        }
+      : {};
     setIsWorkflowLoading(true);
     setError(null);
     setNotice(null);
+    if (dryRun) {
+      setPropagationConflict(null);
+    }
     try {
       const result = await refreshReusableSectionInstances(activeSiteId, activeSection.id, {
         dryRun,
+        ...scopeFilter,
         ...(dryRun ? {} : { reviewedPreview: propagationPreview!.reviewedPreview }),
       });
       await loadReusableSectionWorkflow(activeSection.id);
       setPropagationPreview(dryRun ? result : null);
+      setPropagationConflict(null);
       setNotice(dryRun
-        ? `${result.totals.instances} stale reusable section instance${result.totals.instances === 1 ? '' : 's'} can be refreshed.`
+        ? `${result.totals.instances} linked ${result.totals.instances === 1 ? 'copy' : 'copies'} can be refreshed.`
         : `Refreshed ${result.totals.instances} reusable section instance${result.totals.instances === 1 ? '' : 's'} across ${result.totals.targets} target${result.totals.targets === 1 ? '' : 's'}.${result.completionWarnings.length ? ` ${result.completionWarnings.join(' ')}` : ''}`);
     } catch (refreshError) {
-      setPropagationPreview(null);
-      setError(isAdminPermissionDeniedError(refreshError)
-        ? editPermissionTitle || 'Your account cannot refresh reusable section instances.'
-        : refreshError instanceof Error ? refreshError.message : 'Unable to refresh reusable section instances');
+      const isConflict =
+        !dryRun &&
+        refreshError instanceof AdminContentApiError &&
+        (refreshError.code === 'REUSABLE_SECTION_PREVIEW_CONFLICT' ||
+          refreshError.code === 'REUSABLE_SECTION_PROPAGATION_CONFLICT');
+      if (isConflict) {
+        setPropagationConflict('This section or its pages changed since the preview — run the preview again');
+      } else {
+        setPropagationPreview(null);
+        setPropagationConflict(null);
+        setError(isAdminPermissionDeniedError(refreshError)
+          ? editPermissionTitle || 'Your account cannot refresh reusable section instances.'
+          : refreshError instanceof Error ? refreshError.message : 'Unable to refresh reusable section instances');
+      }
     } finally {
       setIsWorkflowLoading(false);
     }
@@ -1554,6 +1583,7 @@ function ReusableSectionsRoute() {
       setSectionFormSubmitted(false);
       updateRouteSearch({ sectionId: saved.id });
       setNotice(`${saved.name} saved.`);
+      void loadReusableSectionWorkflow(saved.id);
     } catch (saveError) {
       setError(isAdminPermissionDeniedError(saveError)
         ? editPermissionTitle || 'Your account cannot save reusable sections.'
@@ -2074,7 +2104,34 @@ function ReusableSectionsRoute() {
         </PanelContent>
       </Panel>
 
+      {activeSection && sectionInstances && sectionInstances.sectionId === activeSection.id && sectionInstances.totals.stale > 0 ? (
+        <div
+          className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-sm text-amber-900 dark:text-amber-200"
+          data-testid="reusable-section-stale-badge"
+        >
+          <span className="font-medium">
+            {sectionInstances.totals.stale} linked {sectionInstances.totals.stale === 1 ? 'copy is' : 'copies are'} out of date
+          </span>
+          <Button
+            size="sm"
+            variant="primary"
+            onClick={() => {
+              if (workflowsDetailsRef.current) {
+                workflowsDetailsRef.current.open = true;
+                workflowsDetailsRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+              }
+              void refreshSectionInstances(true);
+            }}
+            disabled={Boolean(reusableSectionsInstanceRefreshDisabledReason)}
+            data-testid="reusable-section-stale-review"
+          >
+            Review &amp; update
+          </Button>
+        </div>
+      ) : null}
+
       <details
+        ref={workflowsDetailsRef}
         className="group mb-5 overflow-hidden rounded-lg border border-border bg-card shadow-sm"
         data-testid="reusable-sections-workflows-details"
         data-default-collapsed="true"
@@ -2196,6 +2253,29 @@ function ReusableSectionsRoute() {
                   <div className="text-muted-foreground">Stale</div>
                 </div>
               </div>
+              {sectionInstances && sectionInstances.targets.length > 0 ? (
+                <label className="block text-xs">
+                  <span className="mb-1 block font-medium text-muted-foreground">Target scope</span>
+                  <select
+                    value={propagationScopeKey}
+                    onChange={(event) => {
+                      setPropagationScopeKey(event.target.value);
+                      setPropagationPreview(null);
+                      setPropagationConflict(null);
+                    }}
+                    disabled={Boolean(reusableSectionsInstanceRefreshDisabledReason)}
+                    data-testid="reusable-section-propagation-scope"
+                    className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-foreground disabled:opacity-60"
+                  >
+                    <option value="">All targets ({sectionInstances.targets.length})</option>
+                    {sectionInstances.targets.map((target) => (
+                      <option key={`${target.type}:${target.id}`} value={`${target.type}:${target.id}`}>
+                        {target.type}: {target.title} ({target.status || 'draft'})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : null}
               <div className="flex flex-wrap gap-2">
                 <Button
                   size="sm"
@@ -2228,19 +2308,26 @@ function ReusableSectionsRoute() {
                   size="sm"
                   variant="primary"
                   onClick={() => void refreshSectionInstances(false)}
-                  disabled={Boolean(reusableSectionsInstanceRefreshDisabledReason || !canApplyReusableSectionPropagation(propagationPreview, activeSection?.siteId, activeSection?.id))}
-                  title={reusableSectionsInstanceRefreshDisabledReason || (!canApplyReusableSectionPropagation(propagationPreview, activeSection?.siteId, activeSection?.id) ? 'Run and review the dry-run preview first.' : undefined)}
+                  disabled={Boolean(reusableSectionsInstanceRefreshDisabledReason || propagationConflict || !canApplyReusableSectionPropagation(propagationPreview, activeSection?.siteId, activeSection?.id))}
+                  title={reusableSectionsInstanceRefreshDisabledReason || propagationConflict || (!canApplyReusableSectionPropagation(propagationPreview, activeSection?.siteId, activeSection?.id) ? 'Run and review the dry-run preview first.' : undefined)}
                   aria-describedby={reusableSectionsWorkflowActionStatusId}
                   data-testid="reusable-section-workflow-refresh-instances"
-                  data-action-state={actionStateFromDisabledReason(reusableSectionsInstanceRefreshDisabledReason || (!canApplyReusableSectionPropagation(propagationPreview, activeSection?.siteId, activeSection?.id) ? 'Run and review the dry-run preview first.' : ''))}
-                  data-action-status={actionStatus('Apply reviewed refresh available.', reusableSectionsInstanceRefreshDisabledReason || (!canApplyReusableSectionPropagation(propagationPreview, activeSection?.siteId, activeSection?.id) ? 'Run and review the dry-run preview first.' : ''))}
-                  data-disabled-reason={reusableSectionsInstanceRefreshDisabledReason || (!canApplyReusableSectionPropagation(propagationPreview, activeSection?.siteId, activeSection?.id) ? 'Run and review the dry-run preview first.' : undefined)}
+                  data-action-state={actionStateFromDisabledReason(reusableSectionsInstanceRefreshDisabledReason || propagationConflict || (!canApplyReusableSectionPropagation(propagationPreview, activeSection?.siteId, activeSection?.id) ? 'Run and review the dry-run preview first.' : ''))}
+                  data-action-status={actionStatus('Apply reviewed refresh available.', reusableSectionsInstanceRefreshDisabledReason || propagationConflict || (!canApplyReusableSectionPropagation(propagationPreview, activeSection?.siteId, activeSection?.id) ? 'Run and review the dry-run preview first.' : ''))}
+                  data-disabled-reason={reusableSectionsInstanceRefreshDisabledReason || propagationConflict || (!canApplyReusableSectionPropagation(propagationPreview, activeSection?.siteId, activeSection?.id) ? 'Run and review the dry-run preview first.' : undefined)}
                   iconStart={<RotateCcw className="size-4" />}
                 >
                   Refresh instances
                 </Button>
               </div>
-              {propagationPreview && <ReusableSectionPropagationPreview preview={propagationPreview} />}
+              {propagationPreview && (
+                <ReusableSectionPropagationPreview
+                  preview={propagationPreview}
+                  conflictMessage={propagationConflict}
+                  onRerunPreview={() => void refreshSectionInstances(true)}
+                  isBusy={isWorkflowBusy}
+                />
+              )}
             </div>
           </div>
 

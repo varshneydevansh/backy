@@ -21,6 +21,7 @@ import {
 } from "@/lib/backyStore";
 import { recordSiteCacheInvalidation } from "@/lib/cacheInvalidation";
 import {
+  countDetachedInstancesInContent,
   listReusableSectionInstancesInContent,
   refreshReusableSectionInstancesInContent,
   type ReusableSectionInstance,
@@ -572,8 +573,9 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
     const inventory: BackyReusableSectionPropagationTarget[] = selected.map(target => ({ type: target.type, id: target.id, collectionId: target.collectionId, updatedAt: target.updatedAt || '', ...(target.type === 'product' ? { values: target.values } : { content: target.content }) }));
     const scope = { targetType, targetId: targetId || null, includeProducts };
     const reviewedPreview = buildReusableSectionReviewedPreview(site.id, section, scope, inventory);
-    const plans = selected.map(target => ({ target, result: refreshReusableSectionInstancesInContent(target.content, section) })).filter(plan => plan.result.refreshed > 0);
-    const refreshedTargets = plans.map(({ target, result }) => ({ type: target.type, id: target.id, title: target.title, slug: target.slug, refreshed: result.refreshed }));
+    const plans = selected.map(target => ({ target, result: refreshReusableSectionInstancesInContent(target.content, section), detached: countDetachedInstancesInContent(target.content, section) })).filter(plan => plan.result.refreshed > 0);
+    const refreshedTargets = plans.map(({ target, result, detached }) => ({ type: target.type, id: target.id, title: target.title, slug: target.slug, status: target.status || 'draft', refreshed: result.refreshed, detached }));
+    const totalDetached = selected.reduce((sum, target) => sum + countDetachedInstancesInContent(target.content, section), 0);
     if (!dryRun && !isReusableSectionReviewedPreview(body.reviewedPreview)) return errorResponse(400, 'VALIDATION_ERROR', 'A reviewed dry-run preview is required before refreshing instances.', requestId);
     if (!dryRun && !sameReusableSectionReviewedPreview(body.reviewedPreview as Parameters<typeof sameReusableSectionReviewedPreview>[0], reviewedPreview)) return errorResponse(409, 'REUSABLE_SECTION_PREVIEW_CONFLICT', 'The source, scope, or target inventory changed. Reload and review the dry-run preview.', requestId);
     const productCollection = includeProducts ? repositories ? await repositories.collections.getBySlug(site.id, 'products') : getCollectionByIdOrSlug(site.id, 'products', { includeUnpublished: true }) : undefined;
@@ -598,7 +600,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       }
     }
     return NextResponse.json({ success: true, requestId, data: { dryRun, sectionId: section.id, sourceUpdatedAt: section.updatedAt, reviewedPreview, refreshedTargets,
-      totals: { targets: refreshedTargets.length, instances: refreshedTargets.reduce((sum, target) => sum + target.refreshed, 0) }, cacheInvalidation,
+      totals: { targets: refreshedTargets.length, instances: refreshedTargets.reduce((sum, target) => sum + target.refreshed, 0), detached: totalDetached, publishedTargets: refreshedTargets.filter((target) => target.status === 'published').length }, cacheInvalidation,
       outcome: completionWarnings.length ? 'partial' : 'complete', completionWarnings: [...new Set(completionWarnings)],
       concurrencyBoundary: repositories ? 'database-serializable-transaction' : 'demo-single-process',
     } });
